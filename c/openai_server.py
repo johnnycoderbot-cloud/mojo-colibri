@@ -650,6 +650,10 @@ def model_object(model_id, created):
 
 class APIServer(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = True
+    # The stdlib default backlog is only 5, which caused connection failures
+    # during short local bursts even when request handling had spare capacity.
+    request_queue_size = max(128, socket.SOMAXCONN)
 
     def __init__(self, address, engine, model_id, api_key=None, max_tokens=1024,
                  cors_origins=DEFAULT_CORS_ORIGINS, max_queue=8, queue_timeout=300,

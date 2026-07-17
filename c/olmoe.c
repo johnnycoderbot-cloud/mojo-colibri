@@ -16,6 +16,12 @@
 #include <sys/resource.h>
 #endif
 #include "st.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 /* ---------- config ---------- */
 typedef struct {
@@ -29,17 +35,16 @@ typedef struct {
     float *in_ln, *post_ln, *q, *k, *v, *o, *qn, *kn, *gate;
 } Layer;
 
-/* ---------- cache LRU degli expert (pesi QUANTIZZATI) ----------
- * Ogni weight [out,in] tenuto come int8 (per-riga) + scala float per riga.
- * Cosi' la RAM-cache scende da 4 byte/param (f32) a 1 byte/param: e' il
- * meccanismo che fa stare GLM-5.2 nei 15 GB. dequant-on-use nel matmul. */
-typedef struct { int eid; int8_t *g, *u, *d; float *gs, *us, *ds; uint64_t used; } Slot;
+/* ---------- cache LRU degli expert (pesi quantizzati/packed) ---------- */
+enum { EXPERT_INT8 = 1, EXPERT_INT4 = 2, EXPERT_FP4_E2M1 = 3 };
+typedef struct { int eid; uint8_t *g, *u, *d; float *gs, *us, *ds; uint64_t used; } Slot;
 typedef struct { Slot *slots; int n, cap; } LCache;
 
 typedef struct {
     Cfg c;
     shards S;
-    int quant_bits;        /* bit di quantizzazione degli expert (2..8); storage int8, niente f32 (#134) */
+    int expert_format;     /* INT8, packed INT4, or packed FP4 E2M1 */
+    int expert_group_size; /* 0 = one scale per row; otherwise values per scale */
     float *embed, *lm_head, *final_norm;
     Layer *L;
     LCache *cache;          /* [n_layers] */
@@ -58,6 +63,26 @@ static double rss_gb(void) { struct rusage r; getrusage(RUSAGE_SELF, &r); return
 #endif
 static float *falloc(int64_t n) { float *p = malloc(n*sizeof(float)); if(!p){fprintf(stderr,"OOM %ld\n",(long)n);exit(1);} return p; }
 
+static int configure_compute_threads(int format) {
+#ifdef _OPENMP
+    const char *explicit_threads = getenv("COLI_THREADS");
+    if (!explicit_threads || !*explicit_threads) explicit_threads = getenv("OMP_NUM_THREADS");
+    int threads = explicit_threads && *explicit_threads ? atoi(explicit_threads) : omp_get_num_procs();
+    if (threads < 1) threads = 1;
+    int latency_cap = 8;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (format == EXPERT_FP4_E2M1) latency_cap = 16;
+#endif
+    if ((!explicit_threads || !*explicit_threads) && threads > latency_cap) threads = latency_cap;
+    omp_set_dynamic(0); omp_set_num_threads(threads);
+    fprintf(stderr, "[CPU] OpenMP threads %d%s\n", threads,
+            explicit_threads && *explicit_threads ? " (explicit)" : " (auto, latency-tuned cap)");
+    return threads;
+#else
+    return 1;
+#endif
+}
+
 /* y[S,O] = x[S,I] @ W^T,  W e' [O,I] row-major */
 static void matmul(float *y, const float *x, const float *W, int S, int I, int O) {
     #pragma omp parallel for schedule(static)
@@ -70,6 +95,115 @@ static void matmul(float *y, const float *x, const float *W, int S, int I, int O
             y[(int64_t)s * O + o] = acc;
         }
     }
+}
+
+static int idot_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *setting = getenv("IDOT");
+#if defined(__AVX512VNNI__) || defined(__AVXVNNI__) || defined(__ARM_FEATURE_DOTPROD)
+        enabled = !(setting && *setting == '0');
+#else
+        enabled = setting && *setting != '0';
+#endif
+    }
+    return enabled;
+}
+
+static float quantize_activation_i8(const float *x, int8_t *q, int I) {
+    float maximum = 0.f;
+    for (int i = 0; i < I; i++) { float value = fabsf(x[i]); if (value > maximum) maximum = value; }
+    float scale = maximum / 127.f; if (scale < 1e-12f) scale = 1e-12f;
+    float inverse = 1.f / scale;
+    for (int i = 0; i < I; i++) q[i] = (int8_t)lrintf(x[i] * inverse);
+    return scale;
+}
+
+#if defined(__AVX2__)
+static inline int horizontal_sum_i32(__m256i value) {
+    __m128i low = _mm256_castsi256_si128(value);
+    low = _mm_add_epi32(low, _mm256_extracti128_si256(value, 1));
+    low = _mm_hadd_epi32(low, low); low = _mm_hadd_epi32(low, low);
+    return _mm_cvtsi128_si32(low);
+}
+#endif
+
+static inline int32_t dot_i8_i8(const int8_t *weights, const int8_t *x, int I) {
+    int32_t sum = 0; int i = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    __m512i accumulator = _mm512_setzero_si512();
+    for (; i + 64 <= I; i += 64) {
+        __m512i w = _mm512_loadu_si512((const void *)(weights + i));
+        __m512i input = _mm512_loadu_si512((const void *)(x + i));
+        __mmask64 negative = _mm512_movepi8_mask(w);
+        __m512i signed_input = _mm512_mask_sub_epi8(
+            input, negative, _mm512_setzero_si512(), input);
+        accumulator = _mm512_dpbusd_epi32(accumulator, _mm512_abs_epi8(w), signed_input);
+    }
+    sum = _mm512_reduce_add_epi32(accumulator);
+#elif defined(__AVX2__)
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256i accumulator = _mm256_setzero_si256();
+    for (; i + 32 <= I; i += 32) {
+        __m256i w = _mm256_loadu_si256((const __m256i *)(weights + i));
+        __m256i input = _mm256_loadu_si256((const __m256i *)(x + i));
+        __m256i pairs = _mm256_maddubs_epi16(
+            _mm256_sign_epi8(w, w), _mm256_sign_epi8(input, w));
+        accumulator = _mm256_add_epi32(accumulator, _mm256_madd_epi16(pairs, ones));
+    }
+    sum = horizontal_sum_i32(accumulator);
+#endif
+    for (; i < I; i++) sum += (int32_t)weights[i] * x[i];
+    return sum;
+}
+
+static inline int32_t dot_i4_i8(const uint8_t *packed, const int8_t *x, int I) {
+    int32_t sum = 0; int i = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    const __m256i mask = _mm256_set1_epi8(0x0F);
+    const __m512i offset = _mm512_set1_epi8(8);
+    const __m512i order = _mm512_setr_epi64(0, 1, 4, 5, 2, 3, 6, 7);
+    __m512i accumulator = _mm512_setzero_si512();
+    for (; i + 64 <= I; i += 64) {
+        __m256i bytes = _mm256_loadu_si256((const __m256i *)(packed + (i >> 1)));
+        __m256i low = _mm256_and_si256(bytes, mask);
+        __m256i high = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), mask);
+        __m256i first = _mm256_unpacklo_epi8(low, high);
+        __m256i second = _mm256_unpackhi_epi8(low, high);
+        __m512i w = _mm512_sub_epi8(
+            _mm512_inserti64x4(_mm512_castsi256_si512(first), second, 1), offset);
+        __m512i input = _mm512_permutexvar_epi64(
+            order, _mm512_loadu_si512((const void *)(x + i)));
+        __mmask64 negative = _mm512_movepi8_mask(w);
+        __m512i signed_input = _mm512_mask_sub_epi8(
+            input, negative, _mm512_setzero_si512(), input);
+        accumulator = _mm512_dpbusd_epi32(accumulator, _mm512_abs_epi8(w), signed_input);
+    }
+    sum = _mm512_reduce_add_epi32(accumulator);
+#elif defined(__AVX2__)
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m256i offset = _mm256_set1_epi8(8);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256i accumulator = _mm256_setzero_si256();
+    for (; i + 32 <= I; i += 32) {
+        __m128i bytes = _mm_loadu_si128((const __m128i *)(packed + (i >> 1)));
+        __m128i low = _mm_and_si128(bytes, mask);
+        __m128i high = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
+        __m256i w = _mm256_sub_epi8(
+            _mm256_set_m128i(_mm_unpackhi_epi8(low, high), _mm_unpacklo_epi8(low, high)), offset);
+        __m256i input = _mm256_loadu_si256((const __m256i *)(x + i));
+        __m256i pairs = _mm256_maddubs_epi16(
+            _mm256_sign_epi8(w, w), _mm256_sign_epi8(input, w));
+        accumulator = _mm256_add_epi32(accumulator, _mm256_madd_epi16(pairs, ones));
+    }
+    sum = horizontal_sum_i32(accumulator);
+#endif
+    for (; i + 1 < I; i += 2) {
+        uint8_t byte = packed[i >> 1];
+        sum += ((int)(byte & 15u) - 8) * x[i] + ((int)(byte >> 4) - 8) * x[i + 1];
+    }
+    if (i < I) sum += ((int)(packed[i >> 1] & 15u) - 8) * x[i];
+    return sum;
 }
 
 /* y[1,O] = x[1,I] @ W^T con W quantizzato: q[O,I] int8 + scala per riga.
@@ -91,7 +225,18 @@ static inline int32_t dot_i8_16(const int8_t *a, const int8_t *b) {
     return vaddvq_s32(acc);
 }
 #endif
-static void matmul_q(float *y, const float *x, const int8_t *q, const float *scale, int I, int O) {
+static void matmul_i8(float *y, const float *x, const uint8_t *qraw, const float *scale, int I, int O) {
+    const int8_t *q = (const int8_t *)qraw;
+#if defined(__AVX2__)
+    if (idot_enabled()) {
+        int8_t *quantized = malloc((size_t)I); if (!quantized) { fprintf(stderr, "OOM activation quantization\n"); exit(1); }
+        float input_scale = quantize_activation_i8(x, quantized, I);
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < O; o++)
+            y[o] = (float)dot_i8_i8(q + (int64_t)o * I, quantized, I) * input_scale * scale[o];
+        free(quantized); return;
+    }
+#endif
 #if defined(__ARM_NEON)
     static int idot = -1;
     if (idot < 0) { const char *e = getenv("IDOT"); idot = !(e && *e == '0'); }
@@ -123,22 +268,145 @@ static void matmul_q(float *y, const float *x, const int8_t *q, const float *sca
     }
 }
 
-/* quantizza un weight f32 [O,I] -> int8 q[O,I] + scala[O], simmetrica per riga.
- * Replica quant_dequant() del Python: scale = amax(|w|, riga)/qmax, q = round(w/scale). */
-static void quantize_rows(const float *w, int8_t *q, float *scale, int O, int I, int bits) {
-    int qmax = (1 << (bits - 1)) - 1;     /* 8->127, 4->7, 2->1 */
+static inline float fp4_e2m1_decode(uint8_t code) {
+    static const float value[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    float result = value[code & 7u];
+    return (code & 8u) ? -result : result;
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+static inline float dot_fp4_f32(const uint8_t *packed, const float *x, int count) {
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m512 table = _mm512_setr_ps(
+        0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+        -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f);
+    __m512 accumulator = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= count; i += 16) {
+        __m128i bytes = _mm_loadl_epi64((const __m128i *)(packed + (i >> 1)));
+        __m128i low = _mm_and_si128(bytes, mask);
+        __m128i high = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
+        __m128i codes = _mm_unpacklo_epi8(low, high);
+        __m512 values = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(codes), table);
+        accumulator = _mm512_fmadd_ps(_mm512_loadu_ps(x + i), values, accumulator);
+    }
+    float sum = _mm512_reduce_add_ps(accumulator);
+    for (; i < count; i++) {
+        uint8_t code = (packed[i >> 1] >> ((i & 1) * 4)) & 15u;
+        sum += x[i] * fp4_e2m1_decode(code);
+    }
+    return sum;
+}
+#endif
+
+static void matmul_packed4(float *y, const float *x, const uint8_t *q,
+                           const float *scale, int I, int O, int format, int group_size) {
+    int row_bytes = (I + 1) / 2;
+    int scale_width = group_size > 0 ? group_size : I;
+    int groups = (I + scale_width - 1) / scale_width;
+#if defined(__AVX2__)
+    if (format == EXPERT_INT4 && idot_enabled()) {
+        int8_t *quantized = malloc((size_t)I); if (!quantized) { fprintf(stderr, "OOM activation quantization\n"); exit(1); }
+        float input_scale = quantize_activation_i8(x, quantized, I);
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < O; o++) {
+            float sum = 0.f;
+            const uint8_t *row = q + (int64_t)o * row_bytes;
+            for (int group = 0, start = 0; group < groups; group++, start += scale_width) {
+                int count = I - start < scale_width ? I - start : scale_width;
+                sum += (float)dot_i4_i8(row + (start >> 1), quantized + start, count)
+                       * input_scale * scale[(int64_t)o * groups + group];
+            }
+            y[o] = sum;
+        }
+        free(quantized); return;
+    }
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (format == EXPERT_FP4_E2M1) {
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < O; o++) {
+            float sum = 0.f;
+            const uint8_t *row = q + (int64_t)o * row_bytes;
+            for (int group = 0, start = 0; group < groups; group++, start += scale_width) {
+                int count = I - start < scale_width ? I - start : scale_width;
+                sum += dot_fp4_f32(row + (start >> 1), x + start, count)
+                       * scale[(int64_t)o * groups + group];
+            }
+            y[o] = sum;
+        }
+        return;
+    }
+#endif
+    #pragma omp parallel for schedule(static)
+    for (int o = 0; o < O; o++) {
+        const uint8_t *w = q + (int64_t)o * row_bytes;
+        float acc = 0.f;
+        for (int i = 0; i < I; i++) {
+            uint8_t code = (w[i >> 1] >> ((i & 1) * 4)) & 15u;
+            float value = format == EXPERT_INT4 ? (float)((int)code - 8)
+                                                 : fp4_e2m1_decode(code);
+            acc += x[i] * value * scale[(int64_t)o * groups + i / scale_width];
+        }
+        y[o] = acc;
+    }
+}
+
+static void matmul_expert(float *y, const float *x, const uint8_t *q,
+                          const float *scale, int I, int O, int format, int group_size) {
+    if (format == EXPERT_INT8) matmul_i8(y, x, q, scale, I, O);
+    else matmul_packed4(y, x, q, scale, I, O, format, group_size);
+}
+
+static inline uint8_t fp4_e2m1_encode(float value) {
+    static const float midpoint[7] = {.25f, .75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.f};
+    float magnitude = fabsf(value);
+    uint8_t code = 0;
+    while (code < 7 && magnitude >= midpoint[code]) code++;
+    if (value < 0.f && code) code |= 8u;
+    return code;
+}
+
+/* Encode one f32 [O,I] matrix to INT8, packed INT4, or packed FP4 E2M1. */
+static void quantize_rows(const float *w, uint8_t *q, float *scale,
+                          int O, int I, int format, int group_size) {
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < O; o++) {
         const float *wr = w + (int64_t)o * I;
         float amax = 0.f; for (int i = 0; i < I; i++) { float a = fabsf(wr[i]); if (a > amax) amax = a; }
-        float s = amax / qmax; if (s < 1e-8f) s = 1e-8f;
-        scale[o] = s;
-        int8_t *qr = q + (int64_t)o * I;
-        for (int i = 0; i < I; i++) {
-            int v = (int)lrintf(wr[i] / s);
-            if (v >  qmax) v =  qmax;
-            if (v < -qmax-1) v = -qmax-1;
-            qr[i] = (int8_t)v;
+        if (format == EXPERT_INT8) {
+            float s = amax / 127.f; if (s < 1e-8f) s = 1e-8f;
+            scale[o] = s;
+            int8_t *qr = (int8_t *)q + (int64_t)o * I;
+            for (int i = 0; i < I; i++) {
+                int v = (int)lrintf(wr[i] / s);
+                if (v > 127) v = 127; if (v < -127) v = -127;
+                qr[i] = (int8_t)v;
+            }
+        } else {
+            int row_bytes = (I + 1) / 2;
+            int scale_width = group_size > 0 ? group_size : I;
+            int groups = (I + scale_width - 1) / scale_width;
+            uint8_t *qr = q + (int64_t)o * row_bytes;
+            memset(qr, format == EXPERT_INT4 ? 0x88 : 0, (size_t)row_bytes);
+            for (int group = 0, start = 0; group < groups; group++, start += scale_width) {
+                int stop = start + scale_width < I ? start + scale_width : I;
+                float maximum = 0.f;
+                for (int i = start; i < stop; i++) { float value = fabsf(wr[i]); if (value > maximum) maximum = value; }
+                float denominator = format == EXPERT_INT4 ? 7.f : 6.f;
+                float s = maximum / denominator; if (s < 1e-8f) s = 1e-8f;
+                scale[(int64_t)o * groups + group] = s;
+                for (int i = start; i < stop; i++) {
+                    uint8_t code;
+                    if (format == EXPERT_INT4) {
+                        int v = (int)lrintf(wr[i] / s);
+                        if (v > 7) v = 7; if (v < -8) v = -8;
+                        code = (uint8_t)(v + 8);
+                    } else code = fp4_e2m1_encode(wr[i] / s);
+                    uint8_t shift = (uint8_t)((i & 1) * 4);
+                    qr[i >> 1] = (uint8_t)((qr[i >> 1] & ~(15u << shift)) | (code << shift));
+                }
+            }
         }
     }
 }
@@ -186,9 +454,83 @@ static float *load_t(Model *m, const char *name) {
     return p;
 }
 
-static void model_init(Model *m, const char *snap, int cap, int bits) {
+static const char *expert_format_name(int format) {
+    if (format == EXPERT_INT8) return "int8";
+    if (format == EXPERT_INT4) return "int4";
+    if (format == EXPERT_FP4_E2M1) return "fp4-e2m1";
+    return "unknown";
+}
+
+static int parse_expert_format(const char *value) {
+    if (!value || !*value || !strcmp(value, "auto")) return 0;
+    if (!strcmp(value, "8") || !strcmp(value, "int8")) return EXPERT_INT8;
+    if (!strcmp(value, "4") || !strcmp(value, "int4")) return EXPERT_INT4;
+    if (!strcmp(value, "fp4") || !strcmp(value, "fp4-e2m1")) return EXPERT_FP4_E2M1;
+    return -1;
+}
+
+static int container_expert_format(const char *snap, int *group_size) {
+    char path[2048]; snprintf(path, sizeof(path), "%s/colibri_config.json", snap);
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    fseek(file, 0, SEEK_END); long size = ftell(file); fseek(file, 0, SEEK_SET);
+    char *text = malloc((size_t)size + 1); if (!text) { fclose(file); return 0; }
+    if (fread(text, 1, (size_t)size, file) != (size_t)size) { fclose(file); free(text); return 0; }
+    fclose(file); text[size] = 0;
+    char *arena = NULL; jval *root = json_parse(text, &arena);
+    jval *entry = root ? json_get(root, "expert_format") : NULL;
+    jval *group = root ? json_get(root, "expert_group_size") : NULL;
+    int result = entry && entry->t == J_STR ? parse_expert_format(entry->str) : 0;
+    if (group_size) *group_size = group ? (int)group->num : 0;
+    free(text); free(arena);
+    return result;
+}
+
+static double mem_available_gb(void) {
+#if defined(_WIN32)
+    double total = 0, available = 0; compat_meminfo(&total, &available); return available;
+#elif defined(__linux__)
+    FILE *file = fopen("/proc/meminfo", "r"); if (!file) return 0;
+    char line[256]; double kb = 0;
+    while (fgets(line, sizeof(line), file)) if (sscanf(line, "MemAvailable: %lf", &kb) == 1) break;
+    fclose(file); return kb / 1e6;
+#else
+    return 0;
+#endif
+}
+
+static int64_t matrix_storage_bytes(int format, int O, int I) {
+    return format == EXPERT_INT8 ? (int64_t)O * I : (int64_t)O * ((I + 1) / 2);
+}
+
+static int scale_groups(int group_size, int I) {
+    return group_size > 0 ? (I + group_size - 1) / group_size : 1;
+}
+
+static int auto_cache_capacity(const Cfg *c, int format, int group_size) {
+    double available = mem_available_gb();
+    if (available <= 0) return c->n_experts < 16 ? c->n_experts : 16;
+    int64_t scales = format == EXPERT_INT8
+        ? (int64_t)(2 * c->inter + c->hidden)
+        : (int64_t)2 * c->inter * scale_groups(group_size, c->hidden)
+          + (int64_t)c->hidden * scale_groups(group_size, c->inter);
+    int64_t one = 2 * matrix_storage_bytes(format, c->inter, c->hidden)
+                + matrix_storage_bytes(format, c->hidden, c->inter)
+                + scales * (int)sizeof(float);
+    /* MemAvailable is measured after dense weights load. Keep 12% plus 1 GB for
+     * activations, KV growth, the OS, and request bursts. */
+    double budget = available * .88e9 - 1e9;
+    int cap = budget > 0 ? (int)(budget / ((double)c->n_layers * one)) : 1;
+    if (cap < 1) cap = 1; if (cap > c->n_experts) cap = c->n_experts;
+    fprintf(stderr, "[RAM] %.1f GB available; auto expert cache %d/%d per layer (%.2f MB/expert)\n",
+            available, cap, c->n_experts, one / 1e6);
+    return cap;
+}
+
+static void model_init(Model *m, const char *snap, int cap, int format, int group_size) {
     memset(m, 0, sizeof(*m));
-    m->quant_bits = bits;
+    m->expert_format = format;
+    m->expert_group_size = group_size;
     load_cfg(&m->c, snap);
     st_init(&m->S, snap);
     Cfg *c = &m->c;
@@ -209,6 +551,8 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
         LD(gate, "mlp.gate.weight");
         #undef LD
     }
+    if (cap <= 0) cap = auto_cache_capacity(c, format, group_size);
+    if (cap > c->n_experts) cap = c->n_experts;
     m->cache = calloc(c->n_layers, sizeof(LCache));
     for (int i = 0; i < c->n_layers; i++) { m->cache[i].cap = cap; m->cache[i].slots = calloc(cap, sizeof(Slot)); }
     m->dense_load_s = now_s() - t0;
@@ -218,16 +562,29 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
  * Container pre-quantizzato (convert_olmoe.py: int8 + scale f32 in "name.qs"):
  * lettura raw diretta — meta' I/O e zero quantize_rows a runtime. Prima di
  * questa patch il container int8 causava SIGBUS (st_read_f32 su tensori I8). */
-static void load_expert_w(Model *m, const char *name, int8_t *q, float *scale, int O, int I, float *tmp) {
+static void load_expert_w(Model *m, const char *name, uint8_t *q, float *scale, int O, int I, float *tmp) {
     st_tensor *t = st_find(&m->S, name);
     if (t && t->dtype == 3) {                    /* I8/U8: container colibri */
+        int64_t expected = matrix_storage_bytes(m->expert_format, O, I);
+        if (t->nbytes != expected) {
+            fprintf(stderr, "%s: %s expects %lld bytes, container has %lld; check expert format\n",
+                    name, expert_format_name(m->expert_format), (long long)expected, (long long)t->nbytes);
+            exit(1);
+        }
         char qs[300]; snprintf(qs, sizeof(qs), "%s.qs", name);
+        int expected_scales = m->expert_format == EXPERT_INT8
+            ? O : O * scale_groups(m->expert_group_size, I);
+        if (st_numel(&m->S, qs) != expected_scales) {
+            fprintf(stderr, "%s: expected %d scales for group size %d\n",
+                    qs, expected_scales, m->expert_group_size);
+            exit(1);
+        }
         st_read_raw(&m->S, name, q, 1);
         st_read_f32(&m->S, qs, scale, 1);
         return;
     }
     st_read_f32(&m->S, name, tmp, 1);            /* pread + fadvise DONTNEED */
-    quantize_rows(tmp, q, scale, O, I, m->quant_bits);
+    quantize_rows(tmp, q, scale, O, I, m->expert_format, m->expert_group_size);
 }
 
 /* ---------- cache expert: ritorna i pesi quantizzati (q+scale) da cache o disco ---------- */
@@ -239,11 +596,17 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
     m->miss++;
     Cfg *c = &m->c;
     int64_t ng = (int64_t)c->inter * c->hidden, nd = (int64_t)c->hidden * c->inter;
+    int64_t ng_bytes = matrix_storage_bytes(m->expert_format, c->inter, c->hidden);
+    int64_t nd_bytes = matrix_storage_bytes(m->expert_format, c->hidden, c->inter);
+    int ng_scales = m->expert_format == EXPERT_INT8
+        ? c->inter : c->inter * scale_groups(m->expert_group_size, c->hidden);
+    int nd_scales = m->expert_format == EXPERT_INT8
+        ? c->hidden : c->hidden * scale_groups(m->expert_group_size, c->inter);
     Slot *s;
     if (lc->n < lc->cap) {
         s = &lc->slots[lc->n++];
-        s->g = malloc(ng); s->u = malloc(ng); s->d = malloc(nd);
-        s->gs = falloc(c->inter); s->us = falloc(c->inter); s->ds = falloc(c->hidden);
+        s->g = malloc((size_t)ng_bytes); s->u = malloc((size_t)ng_bytes); s->d = malloc((size_t)nd_bytes);
+        s->gs = falloc(ng_scales); s->us = falloc(ng_scales); s->ds = falloc(nd_scales);
     } else { int lru = 0; for (int i = 1; i < lc->n; i++) if (lc->slots[i].used < lc->slots[lru].used) lru = i; s = &lc->slots[lru]; }
     float *tmp = falloc(ng > nd ? ng : nd);
     char nm[256];
@@ -340,10 +703,10 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
         const float *xs = x + (int64_t)s*D;
         for (int kk = 0; kk < K; kk++) {
             Slot *e; expert_get(m, layer, idx[kk], &e);
-            matmul_q(g, xs, e->g, e->gs, D, I);     /* gate_proj [I,D] */
-            matmul_q(u, xs, e->u, e->us, D, I);     /* up_proj   [I,D] */
+            matmul_expert(g, xs, e->g, e->gs, D, I, m->expert_format, m->expert_group_size);     /* gate_proj [I,D] */
+            matmul_expert(u, xs, e->u, e->us, D, I, m->expert_format, m->expert_group_size);     /* up_proj   [I,D] */
             for (int i = 0; i < I; i++) { float gv = g[i]; g[i] = (gv / (1.f + expf(-gv))) * u[i]; }
-            matmul_q(hh, g, e->d, e->ds, I, D);     /* down_proj [D,I] */
+            matmul_expert(hh, g, e->d, e->ds, I, D, m->expert_format, m->expert_group_size);     /* down_proj [D,I] */
             float w = val[kk];
             float *os = out + (int64_t)s*D;
             for (int d = 0; d < D; d++) os[d] += w * hh[d];
@@ -411,10 +774,28 @@ static int *read_int_array(jval *o, const char *key, int *n_out) {
 int main(int argc, char **argv) {
     const char *snap = getenv("SNAP");
     if (!snap) { fprintf(stderr, "set SNAP=<snapshot directory>\n"); return 1; }
-    int cap  = argc > 1 ? atoi(argv[1]) : 16;
-    int bits = argc > 2 ? atoi(argv[2]) : 8;
-    if (bits < 2 || bits > 8) {   /* expert storage is int8_t: bits>8 truncates in quantize_rows (#134). f32 mode is not implemented here — int8 is already token-exact vs the oracle. */
-        fprintf(stderr, "quant_bits must be 2..8 (got %d); OLMoE experts are int8-backed, no f32 mode\n", bits);
+    int cap = 0;
+    if (argc > 1 && strcmp(argv[1], "auto")) {
+        cap = atoi(argv[1]);
+        if (cap < 1) { fprintf(stderr, "cache must be auto or a positive integer\n"); return 1; }
+    }
+    int requested_format = parse_expert_format(argc > 2 ? argv[2] : "auto");
+    if (requested_format < 0) {
+        fprintf(stderr, "expert format must be auto, int8, int4, or fp4-e2m1\n");
+        return 1;
+    }
+    int group_size = 0;
+    int stored_format = container_expert_format(snap, &group_size);
+    if (requested_format && stored_format && requested_format != stored_format) {
+        fprintf(stderr, "requested %s but container declares %s\n",
+                expert_format_name(requested_format), expert_format_name(stored_format));
+        return 1;
+    }
+    int format = requested_format ? requested_format : stored_format ? stored_format : EXPERT_INT8;
+    configure_compute_threads(format);
+    if (format == EXPERT_INT8) group_size = 0;
+    if (group_size < 0 || (group_size && (group_size < 2 || (group_size & 1)))) {
+        fprintf(stderr, "container expert_group_size must be zero or a positive even integer\n");
         return 1;
     }
     const char *refpath = argc > 3 ? argv[3] : "ref.json";
@@ -426,8 +807,9 @@ int main(int argc, char **argv) {
     int np, nfull; int *prompt = read_int_array(ref,"prompt_ids",&np); int *full = read_int_array(ref,"full_ids",&nfull);
     int n_new = nfull - np;
 
-    printf("== Streaming C engine, cache = %d experts/layer, experts @ %d-bit ==\n", cap, bits);
-    Model m; model_init(&m, snap, cap, bits);
+    Model m; model_init(&m, snap, cap, format, group_size);
+    printf("== Streaming C engine, cache = %d experts/layer, experts = %s, group = %s ==\n",
+           m.cache[0].cap, expert_format_name(format), group_size ? "grouped" : "row");
     printf("resident weights loaded in %.1fs | RSS after load: %.2f GB\n", m.dense_load_s, rss_gb());
 
     int *out = malloc((np + n_new) * sizeof(int));

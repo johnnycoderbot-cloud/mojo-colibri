@@ -69,6 +69,10 @@ The default OpenVINO device is `CPU`. To request an installed Intel accelerator:
 export COLI_OPENVINO_DEVICE=GPU  # or NPU
 ```
 
+OpenVINO defaults to accuracy execution mode so an installed plugin cannot
+silently reduce precision. `COLI_OPENVINO_MODE=performance` is an explicit
+opt-in for workloads that have passed their own output oracle.
+
 ## Build Metal
 
 On macOS:
@@ -94,6 +98,11 @@ Use `pixi run -e vulkan start-colibri` or
 `pixi run -e openvino start-colibri` for those optional environments. Colibri
 automatically selects a safe RAM budget. `COLIBRI_RAM_GB` can provide an
 explicit placement budget; it is not an eager allocation.
+
+For OLMoE experiments, `c/olmoe auto auto ...` separately selects a safe
+expert-cache capacity from currently available physical RAM and reads the
+declared INT8, INT4, or FP4 format from `colibri_config.json`. If all experts
+fit, the cache retains all of them and disk is touched only on initial misses.
 
 The model directory is needed only for the real server. Model weights are not
 downloaded during builds or correctness tests.

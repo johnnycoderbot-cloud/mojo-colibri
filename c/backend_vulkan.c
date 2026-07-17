@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,9 @@ static VkCommandBuffer g_command_buffer;
 static HostBuffer g_input, g_output;
 static char g_device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 static int g_available;
+/* The queue, descriptor set, command buffer, and staging buffers are shared.
+ * Vulkan requires externally synchronized host access to these objects. */
+static pthread_mutex_t g_backend_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int vk_success(VkResult result, const char *operation) {
     if (result == VK_SUCCESS) return 1;
@@ -260,6 +264,7 @@ extern int coli_vulkan_init(void) {
 }
 
 extern void coli_vulkan_shutdown(void) {
+    pthread_mutex_lock(&g_backend_lock);
     if (g_device) vkDeviceWaitIdle(g_device);
     buffer_destroy(&g_input);
     buffer_destroy(&g_output);
@@ -275,6 +280,7 @@ extern void coli_vulkan_shutdown(void) {
     g_set_layout = VK_NULL_HANDLE; g_pipeline_layout = VK_NULL_HANDLE; g_pipeline = VK_NULL_HANDLE;
     g_descriptor_pool = VK_NULL_HANDLE; g_command_pool = VK_NULL_HANDLE; g_command_buffer = VK_NULL_HANDLE;
     g_available = 0; g_device_name[0] = 0;
+    pthread_mutex_unlock(&g_backend_lock);
 }
 
 extern int coli_vulkan_available(void) { return g_available; }
@@ -288,6 +294,13 @@ static size_t weight_bytes(int fmt, int I, int O) {
     return 0;
 }
 
+static void tensor_destroy(ColiVulkanTensor *tensor) {
+    if (!tensor) return;
+    buffer_destroy(&tensor->weights);
+    buffer_destroy(&tensor->scales);
+    free(tensor);
+}
+
 static ColiVulkanTensor *tensor_create(const void *weights, const float *scales,
                                        int fmt, int I, int O) {
     size_t bytes = weight_bytes(fmt, I, O);
@@ -295,7 +308,7 @@ static ColiVulkanTensor *tensor_create(const void *weights, const float *scales,
     ColiVulkanTensor *tensor = (ColiVulkanTensor *)calloc(1, sizeof(*tensor));
     if (!tensor || !buffer_create(&tensor->weights, bytes) ||
         !buffer_create(&tensor->scales, (size_t)O * sizeof(float))) {
-        coli_vulkan_tensor_free(tensor);
+        tensor_destroy(tensor);
         return NULL;
     }
     memset(tensor->weights.mapped, 0, (size_t)tensor->weights.size);
@@ -306,10 +319,10 @@ static ColiVulkanTensor *tensor_create(const void *weights, const float *scales,
     return tensor;
 }
 
-extern int coli_vulkan_matmul(ColiVulkanTensor **tensor,
-                              float *y, const float *x,
-                              const void *weights, const float *scales,
-                              int fmt, int S, int I, int O) {
+static int vulkan_matmul_locked(ColiVulkanTensor **tensor,
+                                float *y, const float *x,
+                                const void *weights, const float *scales,
+                                int fmt, int S, int I, int O) {
     if (!g_available || !tensor || !x || !y || S < 1 || I < 1 || O < 1) return 0;
     if (!*tensor) *tensor = tensor_create(weights, scales, fmt, I, O);
     ColiVulkanTensor *state = *tensor;
@@ -364,9 +377,19 @@ extern int coli_vulkan_matmul(ColiVulkanTensor **tensor,
     return 1;
 }
 
+extern int coli_vulkan_matmul(ColiVulkanTensor **tensor,
+                              float *y, const float *x,
+                              const void *weights, const float *scales,
+                              int fmt, int S, int I, int O) {
+    int ok;
+    pthread_mutex_lock(&g_backend_lock);
+    ok = vulkan_matmul_locked(tensor, y, x, weights, scales, fmt, S, I, O);
+    pthread_mutex_unlock(&g_backend_lock);
+    return ok;
+}
+
 extern void coli_vulkan_tensor_free(ColiVulkanTensor *tensor) {
-    if (!tensor) return;
-    buffer_destroy(&tensor->weights);
-    buffer_destroy(&tensor->scales);
-    free(tensor);
+    pthread_mutex_lock(&g_backend_lock);
+    tensor_destroy(tensor);
+    pthread_mutex_unlock(&g_backend_lock);
 }

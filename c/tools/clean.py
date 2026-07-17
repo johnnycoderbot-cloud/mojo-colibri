@@ -11,6 +11,7 @@ import shutil
 # Files (relative to c/) to remove if present.
 FILES = [
     "olmoe", "olmoe.exe",
+    "olmoe-kernel-bench", "olmoe-kernel-bench.exe",
     "glm", "glm.exe",
     "iobench", "iobench.exe",
     "backend_cuda.o", "backend_loader.o",
@@ -20,6 +21,7 @@ FILES = [
     "backend_vulkan.o", "backend_vulkan.spv", "backend_vulkan_test",
     "backend_openvino.o", "backend_openvino_test",
     "coli_cuda.dll", "coli_cuda.lib", "coli_cuda.exp",
+    "tests/test_olmoe_formats",
 ]
 # Test binaries match this pattern. Only remove executables (.exe on Windows,
 # no extension on Unix) — never .c or .py source files.

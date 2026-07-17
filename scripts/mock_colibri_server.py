@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -71,4 +72,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", 18080), Handler).serve_forever()
+    class StressServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+        request_queue_size = max(128, socket.SOMAXCONN)
+
+    StressServer(("127.0.0.1", 18080), Handler).serve_forever()

@@ -166,7 +166,7 @@ else
 PYTHON    ?= python3
 endif
 CUDA_OBJ  =
-TEST_BINS = tests/test_json$(EXE) tests/test_st$(EXE) tests/test_tier$(EXE) tests/test_grammar$(EXE) tests/test_schema_gbnf$(EXE) tests/test_decode_batch$(EXE) tests/test_idot$(EXE) tests/test_kv_alloc$(EXE) tests/test_i4_acc512$(EXE) tests/test_compat_direct$(EXE)
+TEST_BINS = tests/test_json$(EXE) tests/test_st$(EXE) tests/test_tier$(EXE) tests/test_grammar$(EXE) tests/test_schema_gbnf$(EXE) tests/test_decode_batch$(EXE) tests/test_idot$(EXE) tests/test_olmoe_formats$(EXE) tests/test_kv_alloc$(EXE) tests/test_i4_acc512$(EXE) tests/test_compat_direct$(EXE)
 ifneq (,$(LINUX))
 TEST_BINS += tests/test_uring$(EXE)
 endif
@@ -280,8 +280,8 @@ metal-test: tests/test_backend_metal.mm backend_metal.mm backend_metal.h
 	./backend_metal_test
 
 vulkan-test: backend_vulkan.spv backend_vulkan.c backend_vulkan.h tests/test_backend_vulkan.c
-	$(CC) -O3 -std=c11 $(VULKAN_CFLAGS) backend_vulkan.c tests/test_backend_vulkan.c \
-		-o backend_vulkan_test $(VULKAN_LDFLAGS) -lm
+	$(CC) -O3 -std=c11 -pthread $(VULKAN_CFLAGS) backend_vulkan.c tests/test_backend_vulkan.c \
+		-o backend_vulkan_test $(VULKAN_LDFLAGS) -pthread -lm
 	./backend_vulkan_test
 
 openvino-test: backend_openvino.cpp backend_openvino.h tests/test_backend_openvino.cpp
@@ -301,6 +301,9 @@ cuda-bench: backend_cuda.cu backend_cuda.h tests/bench_tensor_core.cu
 
 olmoe$(EXE): olmoe.c st.h json.h compat.h
 	$(CC) $(CFLAGS) olmoe.c -o olmoe$(EXE) $(LDFLAGS)
+
+olmoe-kernel-bench$(EXE): tools/bench_olmoe_kernels.c olmoe.c st.h json.h compat.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Use a baseline that matches the compiler target. macOS already targets a
 # portable baseline when ARCH is empty; forcing the x86 value there breaks
@@ -342,6 +345,9 @@ tests/test_decode_batch$(EXE): tests/test_decode_batch.c decode_batch.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_idot$(EXE): tests/test_idot.c glm.c st.h uring.h json.h tok.h tok_unicode.h compat.h grammar.h tier.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_olmoe_formats$(EXE): tests/test_olmoe_formats.c olmoe.c st.h json.h compat.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_kv_alloc$(EXE): tests/test_kv_alloc.c glm.c st.h json.h tok.h tok_unicode.h compat.h grammar.h tier.h

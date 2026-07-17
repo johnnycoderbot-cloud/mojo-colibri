@@ -1,7 +1,8 @@
 #version 450
 
 /* One output per workgroup keeps the reference kernel portable even on
- * software Vulkan implementations; optimized vendor shaders can increase it. */
+ * software Vulkan implementations. Hardware-tuned shaders can be supplied
+ * with COLI_VULKAN_SHADER without weakening the compatible default. */
 layout(local_size_x = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer InputBuffer {

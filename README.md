@@ -52,6 +52,25 @@ the Vulkan environment also includes Mesa llvmpipe for portable correctness
 testing. OpenVINO defaults to `CPU`; set `COLI_OPENVINO_DEVICE=GPU` or `NPU`
 only when the matching Intel device and driver are installed.
 
+### Precision is explicit
+
+Colibri distinguishes source precision, packed storage, arithmetic, and the
+accumulator. It never calls INT4 "FP4" or claims a device path that is not
+installed.
+
+| Format | How it is used |
+|---|---|
+| FP32 | Native dense/reference compute and portable accelerator MatMul |
+| BF16 / FP16 | Accepted checkpoint input; expanded to FP32 by the current C loader |
+| FP8 | Accepted by the offline conversion workflow; not treated as FP4 |
+| INT8 | Row-scaled storage; INT8 activations and INT32 accumulation on supported CPU kernels |
+| INT4 | Two integer weights per byte; INT8 activations and INT32 accumulation, with an exact fallback |
+| FP4 E2M1 | Two floating-point weights per byte; group-scaled FP32 reconstruction, including an AVX-512 decoder |
+
+The safe precision is model-dependent. Conversion and kernel support do not
+guarantee model quality, so the conversion verifier measures reconstruction
+error and the real token oracle remains the final gate.
+
 ### What problem it solves
 
 Without this integration, users must install compatible tools, choose and
@@ -67,6 +86,11 @@ layer manually. This project supplies:
 Model weights are not included or downloaded automatically. Users still need a
 compatible model converted to Colibri's format and enough RAM or storage for
 it.
+
+When physical RAM can safely hold the converted experts, OLMoE automatically
+sizes its per-layer cache to retain all of them. Storage is then used only for
+first-load misses. Smaller machines get an LRU RAM cache and stream only the
+misses. The policy reserves memory for the OS and activations.
 
 ### Test without model weights
 
@@ -92,6 +116,20 @@ pixi install -e openvino
 pixi run -e openvino build-colibri-openvino
 pixi run -e openvino test-colibri-openvino
 ```
+
+Run the integrated stress and placement tools with:
+
+```bash
+pixi run stress-ipc
+pixi run -e openvino stress-openvino
+pixi run -e vulkan stress-vulkan
+pixi run bench-olmoe-kernels
+pixi run -e openvino check-backends --model /path/to/converted-model
+```
+
+The placement report lists actual CPU, RAM, Vulkan, OpenVINO GPU/NPU, Metal,
+and TPU availability. A TPU is optional and requires an explicit Edge TPU or
+remote adapter; this repository does not silently route data to a cloud TPU.
 
 On macOS, build the existing Metal backend with:
 
@@ -131,6 +169,23 @@ export COLI_API_KEY=choose-a-private-key
 export COLIBRI_PROMPT='Explain mixture-of-experts models in simple terms.'
 pixi run run-mojo-client
 ```
+
+For OLMoE precision experiments, convert and verify expert weights explicitly:
+
+```bash
+python c/tools/convert_olmoe.py --model /path/to/OLMoE --out /path/to/olmoe-int8 \
+  --expert-format int8
+python c/tools/convert_olmoe.py --model /path/to/OLMoE --out /path/to/olmoe-fp4 \
+  --expert-format fp4-e2m1 --group-size 128
+python c/tools/verify_olmoe_conversion.py --source /path/to/OLMoE \
+  --converted /path/to/olmoe-fp4
+
+SNAP=/path/to/olmoe-fp4 c/olmoe auto auto /path/to/ref.json
+```
+
+`auto auto` means automatic RAM-cache capacity and the format declared by the
+container. The OLMoE executable currently consumes token-ID oracle fixtures;
+the persistent text/OpenAI API path still uses the main Colibri engine.
 
 Keep the default loopback host unless the API is intentionally secured for
 network access. See [Mojo + Colibri local IPC](docs/mojo-colibri-ipc.md) for
