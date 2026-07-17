@@ -17,6 +17,8 @@ FILES = [
     "backend_cuda_test", "backend_cuda_test.exe",
     "backend_cuda_bench", "backend_cuda_bench.exe",
     "backend_metal.o", "backend_metal_test",
+    "backend_vulkan.o", "backend_vulkan.spv", "backend_vulkan_test",
+    "backend_openvino.o", "backend_openvino_test",
     "coli_cuda.dll", "coli_cuda.lib", "coli_cuda.exp",
 ]
 # Test binaries match this pattern. Only remove executables (.exe on Windows,

@@ -10,7 +10,28 @@ host="${COLIBRI_HOST:-127.0.0.1}"
 port="${COLIBRI_PORT:-8000}"
 model_id="${COLIBRI_MODEL_ID:-colibri-local}"
 api_key="${COLI_API_KEY:-local-secret}"
-gpu="${COLIBRI_GPU:-auto}"
+backend="${COLIBRI_BACKEND:-cpu}"
+
+case "$backend" in
+    cpu|metal|vulkan|openvino) ;;
+    *)
+        echo "COLIBRI_BACKEND must be cpu, metal, vulkan, or openvino." >&2
+        exit 2
+        ;;
+esac
+
+export COLI_BACKEND="$backend"
+# This integration is intentionally free of the optional CUDA path inherited
+# from upstream Colibri. Clear stale shell settings before launching.
+export COLI_CUDA=0
+unset COLI_GPU COLI_GPUS CUDA_DENSE CUDA_EXPERT_GB
+
+if [[ "$backend" == "vulkan" && -z "${VK_ICD_FILENAMES:-}" && -n "${CONDA_PREFIX:-}" ]]; then
+    software_icd="$CONDA_PREFIX/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    if ! compgen -G '/usr/share/vulkan/icd.d/*.json' >/dev/null && [[ -f "$software_icd" ]]; then
+        export VK_ICD_FILENAMES="$software_icd"
+    fi
+fi
 
 args=(
     serve
@@ -19,16 +40,11 @@ args=(
     --port "$port"
     --model-id "$model_id"
     --api-key "$api_key"
-    --gpu "$gpu"
     --auto-tier
 )
 
 if [[ -n "${COLIBRI_RAM_GB:-}" ]]; then
     args+=(--ram "$COLIBRI_RAM_GB")
-fi
-
-if [[ -n "${COLIBRI_VRAM_GB:-}" ]]; then
-    args+=(--vram "$COLIBRI_VRAM_GB")
 fi
 
 exec python3 c/coli "${args[@]}"

@@ -69,6 +69,9 @@ c/tests/test_i4_acc512
 c/tests/test_idot
 c/tests/test_kv_alloc
 c/tests/test_uring
+c/backend_vulkan.spv
+c/backend_vulkan_test
+c/backend_openvino_test
 # pixi environments
 .pixi/*
 !.pixi/config.toml

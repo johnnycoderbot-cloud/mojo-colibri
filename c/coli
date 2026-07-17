@@ -210,7 +210,14 @@ def env_for(a):
         if a.vram and a.gpu!="none": e["CUDA_EXPERT_GB"]=str(a.vram)
         try:
             ram,ctx,devices,vram=resource_request(a,e)
-            plan=build_plan(a.model,ram,ctx,devices,vram,policy=a.policy)
+            # Resource planning probes the legacy CUDA tier only when a caller
+            # explicitly requests it. CPU/Vulkan/OpenVINO/Metal launches do not
+            # invoke an NVIDIA-specific discovery command.
+            cuda_requested = e.get("COLI_CUDA") == "1" or (
+                a.gpu is not None and a.gpu != "none"
+            )
+            plan=build_plan(a.model,ram,ctx,devices,vram,policy=a.policy,
+                            gpus=None if cuda_requested else [])
         except (OSError,ValueError,json.JSONDecodeError) as error:
             sys.exit(f"{C.yel}invalid resource plan:{C.r} {error}")
         has_cuda=cuda_binary()

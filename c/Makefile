@@ -207,13 +207,41 @@ LDFLAGS  += -framework Metal -framework Foundation -lc++
 METAL_OBJ = backend_metal.o
 endif
 
+# Vendor-neutral Vulkan compute backend. The GLSL reference kernel is compiled
+# to SPIR-V at build time; the runtime uses the standard Khronos Vulkan loader.
+VULKAN          ?= 0
+VULKAN_OBJ       =
+VULKAN_ASSET     =
+VULKAN_CFLAGS   ?=
+VULKAN_LDFLAGS  ?= -lvulkan
+GLSLANG         ?= glslangValidator
+ifeq ($(VULKAN),1)
+CFLAGS       += -DCOLI_VULKAN $(VULKAN_CFLAGS)
+LDFLAGS      += $(VULKAN_LDFLAGS)
+VULKAN_OBJ    = backend_vulkan.o
+VULKAN_ASSET  = backend_vulkan.spv
+endif
+
+# OpenVINO backend for Intel-oriented CPU/GPU/NPU execution. The C host links
+# the C++ adapter and OpenVINO runtime only in this opt-in build.
+OPENVINO          ?= 0
+OPENVINO_OBJ       =
+OPENVINO_CXX      ?= g++
+OPENVINO_CFLAGS   ?=
+OPENVINO_LDFLAGS  ?= -lopenvino -lstdc++
+ifeq ($(OPENVINO),1)
+CFLAGS       += -DCOLI_OPENVINO
+LDFLAGS      += $(OPENVINO_LDFLAGS)
+OPENVINO_OBJ  = backend_openvino.o
+endif
+
 all: glm$(EXE)
 
 # phony 'glm' → 'glm.exe' on Windows (so 'make glm' and 'coli build' work on every platform)
 glm: glm$(EXE)
 
-glm$(EXE): glm.c st.h uring.h json.h tok.h tok_unicode.h compat.h grammar.h $(CUDA_OBJ) $(METAL_OBJ)
-	$(CC) $(CFLAGS) glm.c $(CUDA_OBJ) $(METAL_OBJ) -o glm$(EXE) $(LDFLAGS)
+glm$(EXE): glm.c st.h uring.h json.h tok.h tok_unicode.h compat.h grammar.h $(CUDA_OBJ) $(METAL_OBJ) $(VULKAN_OBJ) $(OPENVINO_OBJ) $(VULKAN_ASSET)
+	$(CC) $(CFLAGS) glm.c $(CUDA_OBJ) $(METAL_OBJ) $(VULKAN_OBJ) $(OPENVINO_OBJ) -o glm$(EXE) $(LDFLAGS)
 
 # Windows runtime loader object: resolves coli_cuda_* from coli_cuda.dll.
 backend_loader.o: backend_loader.c backend_cuda.h compat.h
@@ -238,9 +266,28 @@ backend_cuda.o: backend_cuda.cu backend_cuda.h
 backend_metal.o: backend_metal.mm backend_metal.h
 	$(METALXX) -c backend_metal.mm -o $@
 
+backend_vulkan.spv: backend_vulkan.comp
+	$(GLSLANG) -V --target-env vulkan1.1 $< -o $@
+
+backend_vulkan.o: backend_vulkan.c backend_vulkan.h
+	$(CC) $(CFLAGS) -c backend_vulkan.c -o $@
+
+backend_openvino.o: backend_openvino.cpp backend_openvino.h
+	$(OPENVINO_CXX) -O3 -std=c++17 $(OPENVINO_CFLAGS) -c backend_openvino.cpp -o $@
+
 metal-test: tests/test_backend_metal.mm backend_metal.mm backend_metal.h
 	$(METALXX) tests/test_backend_metal.mm backend_metal.mm -framework Metal -framework Foundation -o backend_metal_test
 	./backend_metal_test
+
+vulkan-test: backend_vulkan.spv backend_vulkan.c backend_vulkan.h tests/test_backend_vulkan.c
+	$(CC) -O3 -std=c11 $(VULKAN_CFLAGS) backend_vulkan.c tests/test_backend_vulkan.c \
+		-o backend_vulkan_test $(VULKAN_LDFLAGS) -lm
+	./backend_vulkan_test
+
+openvino-test: backend_openvino.cpp backend_openvino.h tests/test_backend_openvino.cpp
+	$(OPENVINO_CXX) -O3 -std=c++17 $(OPENVINO_CFLAGS) backend_openvino.cpp \
+		tests/test_backend_openvino.cpp -o backend_openvino_test $(OPENVINO_LDFLAGS)
+	./backend_openvino_test
 
 cuda-test: backend_cuda.cu backend_cuda.h tests/test_backend_cuda.cu
 	@command -v $(NVCC) >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
@@ -332,6 +379,7 @@ install: glm$(EXE) olmoe$(EXE)
 	$(INSTALL) -m 755 olmoe$(EXE) $(DESTDIR)$(LIBEXECDIR)/olmoe$(EXE)
 	$(INSTALL) -m 644 resource_plan.py doctor.py openai_server.py $(DESTDIR)$(LIBEXECDIR)/
 	$(INSTALL) -m 644 tools/*.py $(DESTDIR)$(LIBEXECDIR)/tools/
+	@if [ -n "$(VULKAN_ASSET)" ]; then $(INSTALL) -m 644 $(VULKAN_ASSET) $(DESTDIR)$(LIBEXECDIR)/; fi
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/coli
@@ -342,4 +390,4 @@ clean:
 
 bench: iobench$(EXE)
 	@if [ -n "$(ARGS)" ]; then ./iobench$(EXE) $(ARGS); else echo "built iobench$(EXE) — run: ./iobench$(EXE) <file> <MB> <iters> <threads> <direct 0|1>"; fi
-.PHONY: all glm cuda-test cuda-bench cuda-dll portable test-c test-python test check clean install uninstall bench
+.PHONY: all glm cuda-test cuda-bench cuda-dll metal-test vulkan-test openvino-test portable test-c test-python test check clean install uninstall bench

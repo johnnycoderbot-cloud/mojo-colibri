@@ -2,92 +2,126 @@
   <img src="assets/colibri.svg" width="500" alt="colibrì — tiny engine, immense model">
 </p>
 
-## Mojo + Colibri integration
+## Mojo + Colibri portable integration
 
 ### What this is
 
-This project connects two small, focused programs so they can run a large AI
-model locally:
+This project connects a local AI engine to a small controller:
 
-- **Colibri** is the C inference engine. It loads compatible converted model
-  weights, manages them across RAM and an optional NVIDIA GPU, and generates
-  tokens.
+- **Colibri** is the C inference engine. It loads converted model weights,
+  manages them in system RAM, and generates tokens.
 - **Mojo** is the controller. It sends prompts to Colibri and receives the
-  generated response. Mojo does not load or run the model itself.
-- **Pixi** installs the pinned Mojo, Python, and CUDA build tools and exposes
-  the setup, build, test, and launch commands.
+  response. Mojo does not load the model itself.
+- **Pixi** installs reproducible build and runtime environments.
 
-The controller and engine remain separate processes. They communicate through
-an OpenAI-compatible HTTP endpoint bound to `127.0.0.1` by default:
+**NVIDIA hardware and CUDA are not required.** CPU is the default, the default
+environment contains no CUDA packages, and the provided launcher explicitly
+disables Colibri's inherited optional CUDA path.
 
 ```text
 Application or prompt
         |
         v
-Mojo controller -> local HTTP request -> Colibri C engine
-                                            |
-                                            v
-                                    model in RAM/GPU
-                                            |
-                                            v
-                                   generated response
+Mojo controller -> local OpenAI-compatible HTTP API -> Colibri
+                                                       |
+                         +-----------------------------+------------------+
+                         |             |               |                  |
+                        CPU          Vulkan         OpenVINO            Metal
+                         |             |               |                  |
+                         +-------------+---------------+------------------+
+                                                       |
+                                                       v
+                                               generated response
 ```
 
-This separation keeps the fast C inference code independent while allowing a
-Mojo application, automation, or webhook handler to use the model through a
-simple and familiar API.
+The API is the same for every backend, so applications do not need hardware-
+specific Mojo code.
+
+### Backend design
+
+| Backend | Purpose | Current behavior |
+|---|---|---|
+| Native CPU | Universal required baseline | Complete Colibri execution path; selected by default and tested on x86-64 with AVX-512 |
+| Vulkan | Vendor-neutral GPU compute | Standard Khronos compute shader handles f32, int8, int4, and int2 resident MatMul; streaming experts fall back to CPU |
+| OpenVINO | Intel-oriented CPU, GPU, and NPU execution | OpenVINO graphs handle f32, int8, int4, and int2 resident MatMul; streaming experts fall back to CPU |
+| Metal | Apple GPU execution | Existing Colibri Metal backend for macOS and Apple Silicon |
+
+CPU fallback keeps the model functional when an accelerator cannot accept a
+tensor. Vulkan requires a working Vulkan driver for hardware acceleration;
+the Vulkan environment also includes Mesa llvmpipe for portable correctness
+testing. OpenVINO defaults to `CPU`; set `COLI_OPENVINO_DEVICE=GPU` or `NPU`
+only when the matching Intel device and driver are installed.
 
 ### What problem it solves
 
-Running Mojo and Colibri together normally requires users to install matching
-toolchains, compile for their GPU, start the model server, construct API
-requests, and diagnose each layer separately. This integration provides:
+Without this integration, users must install compatible tools, choose and
+compile an engine backend, start the server, build API requests, and test each
+layer manually. This project supplies:
 
-- a reproducible toolchain defined by `pixi.lock`;
-- automatic NVIDIA GPU architecture detection during CUDA compilation;
-- automatic Colibri RAM, VRAM, and GPU placement defaults;
-- one command each for CPU builds, CUDA builds, server launch, and the Mojo
-  client;
-- CPU, CUDA, Mojo, and model-free end-to-end IPC checks.
+- a CPU-first environment with no vendor-specific GPU dependency;
+- separate optional Vulkan and OpenVINO environments;
+- automatic RAM and CPU-thread planning;
+- backend correctness tests independent of model weights;
+- a backend-neutral Mojo client and authenticated IPC smoke test.
 
-It does not include or download model weights. Users still need a compatible
-model converted to Colibri's format and enough memory or storage for that
-model.
+Model weights are not included or downloaded automatically. Users still need a
+compatible model converted to Colibri's format and enough RAM or storage for
+it.
 
-### Who can use it
+### Test without model weights
 
-The included Pixi environment targets Linux x86-64. It can run on native Linux
-or a Linux environment on Windows. An NVIDIA GPU and driver are optional:
-
-- NVIDIA systems can use the automatically configured CUDA path.
-- Systems without an NVIDIA GPU can use `pixi run build-colibri` for CPU
-  inference.
-- Intel CPUs can use the CPU path. OpenVINO acceleration for Intel GPUs or
-  NPUs is not currently implemented and would require a separate backend.
-
-### Try the integration without a model
-
-These commands install the environment, inspect the GPU, build Colibri, and
-test the complete Mojo request/response path using a temporary mock server:
+The default path builds and tests CPU Colibri plus the complete Mojo request
+and response flow:
 
 ```bash
 pixi install
-pixi run check-mojo-gpu
-pixi run build-colibri-cuda
+pixi run build-colibri
+pixi run test-colibri
+pixi run check-mojo-client
 pixi run test-ipc
 ```
 
-On a CPU-only machine, replace `build-colibri-cuda` with `build-colibri` and
-skip `check-mojo-gpu`. The mock IPC test does not download or load a model.
+Optional backend correctness tests are isolated from the default environment:
+
+```bash
+pixi install -e vulkan
+pixi run -e vulkan build-colibri-vulkan
+pixi run -e vulkan test-colibri-vulkan
+
+pixi install -e openvino
+pixi run -e openvino build-colibri-openvino
+pixi run -e openvino test-colibri-openvino
+```
+
+On macOS, build the existing Metal backend with:
+
+```bash
+make -C c clean
+make -C c glm METAL=1 ARCH=native
+```
 
 ### Use a real model
 
-Start Colibri after placing converted model weights on the machine:
+Build one backend, set the model directory, and launch its environment. For
+the default CPU path:
 
 ```bash
 export COLI_MODEL=/path/to/colibri-model
 export COLI_API_KEY=choose-a-private-key
+export COLIBRI_BACKEND=cpu
 pixi run start-colibri
+```
+
+For Vulkan or OpenVINO, use the corresponding build and environment:
+
+```bash
+export COLIBRI_BACKEND=vulkan
+pixi run -e vulkan start-colibri
+
+# Or:
+export COLIBRI_BACKEND=openvino
+export COLI_OPENVINO_DEVICE=CPU
+pixi run -e openvino start-colibri
 ```
 
 In a second terminal, send a prompt with Mojo:
@@ -98,13 +132,9 @@ export COLIBRI_PROMPT='Explain mixture-of-experts models in simple terms.'
 pixi run run-mojo-client
 ```
 
-Colibri detects resources automatically. Advanced users can override the
-defaults with `COLIBRI_CUDA_ARCH`, `COLIBRI_RAM_GB`, and `COLIBRI_VRAM_GB`.
 Keep the default loopback host unless the API is intentionally secured for
-network access.
-
-See [Mojo + Colibri local IPC](docs/mojo-colibri-ipc.md) for detailed setup,
-validation, model launch, and hardware tuning.
+network access. See [Mojo + Colibri local IPC](docs/mojo-colibri-ipc.md) for
+detailed setup and validation.
 
 **Tiny engine, immense model.** Run **GLM-5.2 (744B-parameter MoE)** on a consumer machine with ~25 GB of RAM — in pure C, with zero dependencies, by streaming experts from disk.
 
