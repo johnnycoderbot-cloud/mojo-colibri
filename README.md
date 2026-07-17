@@ -2,6 +2,21 @@
   <img src="assets/colibri.svg" width="500" alt="colibrì — tiny engine, immense model">
 </p>
 
+## Mojo controller integration
+
+This fork adds a reproducible Mojo controller, local OpenAI-compatible IPC,
+and portable CPU/CUDA build checks. It does not download model weights.
+
+```bash
+pixi install
+pixi run check-mojo-gpu
+pixi run build-colibri-cuda
+pixi run test-ipc
+```
+
+See [Mojo + Colibri local IPC](docs/mojo-colibri-ipc.md) for setup, model
+launch, and RAM/VRAM tuning.
+
 **Tiny engine, immense model.** Run **GLM-5.2 (744B-parameter MoE)** on a consumer machine with ~25 GB of RAM — in pure C, with zero dependencies, by streaming experts from disk.
 
 Colibrì is a lightweight, quality-preserving MoE runtime that treats VRAM,

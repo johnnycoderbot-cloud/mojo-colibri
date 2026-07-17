@@ -1,0 +1,22 @@
+[workspace]
+channels = ["https://conda.modular.com/max", "conda-forge"]
+name = "enterprise-ai"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks]
+build-colibri = "make -C c glm ARCH=native"
+build-colibri-cuda = "bash scripts/build-colibri-cuda.sh"
+test-colibri = "make -C c test-c ARCH=native"
+test-colibri-cuda = "bash scripts/test-colibri-cuda.sh"
+check-mojo-client = "mojo build mojo/colibri_client.mojo -o .pixi/colibri-client"
+check-mojo-gpu = "mojo mojo/check_gpu.mojo"
+run-mojo-client = "mojo mojo/colibri_client.mojo"
+start-colibri = "bash scripts/start-colibri.sh"
+test-ipc = "bash scripts/test-ipc.sh"
+
+[dependencies]
+mojo = ">=1.0.0b2,<2"
+python = ">=3.10,<3.15"
+cuda-nvcc = ">=13.3,<13.4"
+cuda-cudart-dev = ">=13.3,<13.4"
