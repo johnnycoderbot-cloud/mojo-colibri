@@ -213,13 +213,17 @@ VULKAN          ?= 0
 VULKAN_OBJ       =
 VULKAN_ASSET     =
 VULKAN_CFLAGS   ?=
+ifneq ($(IS_WIN),)
+VULKAN_LDFLAGS  ?= -lvulkan-1
+else
 VULKAN_LDFLAGS  ?= -lvulkan
+endif
 GLSLANG         ?= glslangValidator
 ifeq ($(VULKAN),1)
 CFLAGS       += -DCOLI_VULKAN $(VULKAN_CFLAGS)
 LDFLAGS      += $(VULKAN_LDFLAGS)
 VULKAN_OBJ    = backend_vulkan.o
-VULKAN_ASSET  = backend_vulkan.spv
+VULKAN_ASSET  = backend_vulkan.spv backend_vulkan_fast.spv
 endif
 
 # OpenVINO backend for Intel-oriented CPU/GPU/NPU execution. The C host links
@@ -267,6 +271,9 @@ backend_metal.o: backend_metal.mm backend_metal.h
 	$(METALXX) -c backend_metal.mm -o $@
 
 backend_vulkan.spv: backend_vulkan.comp
+	$(GLSLANG) -V --target-env vulkan1.1 $< -o $@
+
+backend_vulkan_fast.spv: backend_vulkan_fast.comp
 	$(GLSLANG) -V --target-env vulkan1.1 $< -o $@
 
 backend_vulkan.o: backend_vulkan.c backend_vulkan.h
@@ -383,7 +390,7 @@ install: glm$(EXE) olmoe$(EXE)
 	$(INSTALL) -m 755 coli $(DESTDIR)$(BINDIR)/coli
 	$(INSTALL) -m 755 glm$(EXE) $(DESTDIR)$(LIBEXECDIR)/glm$(EXE)
 	$(INSTALL) -m 755 olmoe$(EXE) $(DESTDIR)$(LIBEXECDIR)/olmoe$(EXE)
-	$(INSTALL) -m 644 resource_plan.py doctor.py openai_server.py $(DESTDIR)$(LIBEXECDIR)/
+	$(INSTALL) -m 644 resource_plan.py hardware.py doctor.py openai_server.py $(DESTDIR)$(LIBEXECDIR)/
 	$(INSTALL) -m 644 tools/*.py $(DESTDIR)$(LIBEXECDIR)/tools/
 	@if [ -n "$(VULKAN_ASSET)" ]; then $(INSTALL) -m 644 $(VULKAN_ASSET) $(DESTDIR)$(LIBEXECDIR)/; fi
 

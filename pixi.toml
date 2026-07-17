@@ -14,6 +14,9 @@ test-colibri-openvino = "bash scripts/test-colibri-openvino.sh"
 test-colibri-vulkan = "bash scripts/test-colibri-vulkan.sh"
 check-mojo-client = "mojo build mojo/colibri_client.mojo -o .pixi/colibri-client"
 check-backends = "python scripts/detect-backends.py"
+check-ai-adapters = "python scripts/auto-route.py adapters"
+plan-ai = "python scripts/ai-pipeline.py plan"
+stress-ai = "python scripts/stress-ai-lifecycle.py --seconds 3"
 stress-ipc = "python scripts/stress-ipc.py --spawn-mock --requests 5000 --concurrency 64"
 stress-openvino = "bash scripts/stress-portable-backends.sh openvino --seconds 5 --threads 8 --lifecycle 25 --resident 32"
 stress-vulkan = "bash scripts/stress-portable-backends.sh vulkan --seconds 5 --threads 8 --lifecycle 25 --resident 32"
@@ -35,7 +38,14 @@ libvulkan-loader = ">=1.4,<2"
 mesalib = ">=26,<27"
 vulkan-headers = ">=1.3,<2"
 
+[feature.max.dependencies]
+modular = "*"
+
+[feature.max.tasks]
+check-max = "max --version"
+
 [environments]
 default = []
 openvino = ["openvino"]
 vulkan = ["vulkan"]
+max = ["max"]

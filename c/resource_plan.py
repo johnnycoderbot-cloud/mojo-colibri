@@ -77,12 +77,6 @@ def analyze_model(model):
 
 
 def memory_available():
-    # Linux (and MSYS2/Git-Bash CPython where /proc exists): MemAvailable.
-    try:
-        text = Path("/proc/meminfo").read_text()
-        return int(re.search(r"MemAvailable:\s+(\d+)", text).group(1)) * 1024
-    except (OSError, AttributeError):
-        pass
     # Windows native CPython: GlobalMemoryStatusEx -> ullAvailPhys.
     # Same definition the C engine uses (compat_meminfo in compat.h):
     # standby/free/zero pages, i.e. reclaimable without swapping.
@@ -95,6 +89,8 @@ def memory_available():
                             ("dwMemoryLoad", ctypes.c_ulong),
                             ("ullTotalPhys", ctypes.c_ulonglong),
                             ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
                             ("ullTotalVirtual", ctypes.c_ulonglong),
                             ("ullAvailVirtual", ctypes.c_ulonglong),
                             ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
@@ -115,6 +111,14 @@ def memory_available():
             if kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(total_kb)):
                 return total_kb.value * 1024
         except OSError:
+            pass
+    # Linux: MemAvailable. Check this after native Windows because some hosted
+    # Windows environments expose an unrelated /proc tree.
+    if sys.platform.startswith("linux"):
+        try:
+            text = Path("/proc/meminfo").read_text()
+            return int(re.search(r"MemAvailable:\s+(\d+)", text).group(1)) * 1024
+        except (OSError, AttributeError):
             pass
     # macOS: no /proc and not win32. Sum the reclaimable pages reported by vm_stat
     # (free + inactive + speculative + purgeable) — the same "reclaimable without swapping"
@@ -139,6 +143,40 @@ def memory_available():
             if total:
                 return int(total)
         except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return 0
+
+
+def memory_total():
+    """Return installed physical memory using the native OS interface."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            stat = MEMORYSTATUSEX(dwLength=ctypes.sizeof(MEMORYSTATUSEX))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return stat.ullTotalPhys
+        except OSError:
+            pass
+    if sys.platform.startswith("linux"):
+        try:
+            text = Path("/proc/meminfo").read_text()
+            return int(re.search(r"MemTotal:\s+(\d+)", text).group(1)) * 1024
+        except (OSError, AttributeError):
+            pass
+    if sys.platform == "darwin":
+        try:
+            output = subprocess.run(["sysctl", "-n", "hw.memsize"], text=True,
+                                    capture_output=True, timeout=5, check=False).stdout.strip()
+            return int(output) if output else 0
+        except (OSError, ValueError, subprocess.SubprocessError):
             pass
     return 0
 

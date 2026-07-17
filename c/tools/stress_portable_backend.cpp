@@ -11,7 +11,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <unistd.h>
+#endif
 
 #if defined(STRESS_OPENVINO)
 #include "../backend_openvino.h"
@@ -149,11 +155,20 @@ static bool close_enough(const std::vector<float> &actual,
 }
 
 static double rss_mib() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(),
+                              reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters),
+                              sizeof(counters))) return 0.0;
+    return static_cast<double>(counters.WorkingSetSize) / (1024.0 * 1024.0);
+#else
     std::ifstream statm("/proc/self/statm");
     long total = 0, resident = 0;
     statm >> total >> resident;
     const long page = sysconf(_SC_PAGESIZE);
     return resident * static_cast<double>(page) / (1024.0 * 1024.0);
+#endif
 }
 
 struct BenchResult {

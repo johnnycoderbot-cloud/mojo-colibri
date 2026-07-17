@@ -10,17 +10,17 @@ host="${COLIBRI_HOST:-127.0.0.1}"
 port="${COLIBRI_PORT:-8000}"
 model_id="${COLIBRI_MODEL_ID:-colibri-local}"
 api_key="${COLI_API_KEY:-local-secret}"
-backend="${COLIBRI_BACKEND:-cpu}"
+backend="${COLIBRI_BACKEND:-auto}"
+utilization="${COLI_UTILIZATION:-adaptive}"
 
 case "$backend" in
-    cpu|metal|vulkan|openvino) ;;
+    auto|cpu|metal|vulkan|openvino) ;;
     *)
-        echo "COLIBRI_BACKEND must be cpu, metal, vulkan, or openvino." >&2
+        echo "COLIBRI_BACKEND must be auto, cpu, metal, vulkan, or openvino." >&2
         exit 2
         ;;
 esac
 
-export COLI_BACKEND="$backend"
 # This integration is intentionally free of the optional CUDA path inherited
 # from upstream Colibri. Clear stale shell settings before launching.
 export COLI_CUDA=0
@@ -40,6 +40,8 @@ args=(
     --port "$port"
     --model-id "$model_id"
     --api-key "$api_key"
+    --backend "$backend"
+    --utilization "$utilization"
     --auto-tier
 )
 

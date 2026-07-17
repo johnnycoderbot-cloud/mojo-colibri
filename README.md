@@ -87,6 +87,40 @@ Model weights are not included or downloaded automatically. Users still need a
 compatible model converted to Colibri's format and enough RAM or storage for
 it.
 
+### Automatic model routing
+
+The zero-configuration entry point accepts Colibri containers, ONNX, GGUF,
+MLIR/VMFB, and supported repository models. It detects installed adapters,
+rejects incompatible paths, benchmarks comparable choices on first use, caches
+the measured winner for that model and hardware, and falls back after a launch
+failure. CUDA is not required.
+
+On native Windows, install the complete baseline and show the detected paths:
+
+```powershell
+.\scripts\install-ai-runtime.ps1
+.\c\mio_env\Scripts\python.exe .\scripts\auto-route.py adapters
+```
+
+Then give the router a model. ONNX automatically means inference; GGUF and
+Colibri models automatically mean generation:
+
+```powershell
+.\c\mio_env\Scripts\python.exe .\scripts\auto-route.py run D:\AI\Models\model.onnx
+.\c\mio_env\Scripts\python.exe .\scripts\auto-route.py run D:\AI\Models\model.gguf --prompt "Hello"
+```
+
+See [automatic runtime routing](docs/automatic-runtime-routing.md) for the
+architecture, manual overrides, lifecycle planning for training/quantization,
+RAM-first behavior, and the exact boundaries of the optional IREE, MAX/Mojo,
+Windows ML/DirectML, and llama.cpp paths.
+
+The lifecycle planner also has explicit `image-generation` and
+`video-generation` activities. On Windows it installs and selects PyTorch
+DirectML for diffusion denoisers, attention/decoder graphs, and frame-batched
+temporal work when that path passes the installed-device probe; CPU remains the
+fallback and no CUDA package is required.
+
 When physical RAM can safely hold the converted experts, OLMoE automatically
 sizes its per-layer cache to retain all of them. Storage is then used only for
 first-load misses. Smaller machines get an LRU RAM cache and stream only the

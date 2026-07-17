@@ -821,11 +821,24 @@ int main(int argc, char **argv) {
     printf("\nReference: ");  for (int i=np;i<nfull;i++) printf("%d ", full[i]);
     printf("\nC engine : ");  for (int i=np;i<nfull;i++) { printf("%d ", out[i]); if (out[i]==full[i]) match++; }
     printf("\nMatching tokens: %d/%d\n", match, n_new);
+    double match_ratio=n_new>0?(double)match/n_new:1.0;
+    const char *minimum_env=getenv("COLI_ORACLE_MIN_MATCH");
+    double minimum=minimum_env?atof(minimum_env):1.0;
+    if(minimum<0.0||minimum>1.0){
+        fprintf(stderr,"COLI_ORACLE_MIN_MATCH must be between 0 and 1\n"); return 2;
+    }
+    int first_match=n_new==0||out[np]==full[np];
+    const char *first_env=getenv("COLI_ORACLE_REQUIRE_FIRST");
+    int require_first=!first_env||strcmp(first_env,"0");
+    int oracle_ok=match_ratio+1e-12>=minimum&&(!require_first||first_match);
+    printf("Oracle gate: %s (match %.1f%%, minimum %.1f%%, first token %s)\n",
+           oracle_ok?"PASS":"FAIL",100.0*match_ratio,100.0*minimum,
+           first_match?"match":"mismatch");
     double tot = m.hits + m.miss;
     printf("\nPEAK RSS: %.2f GB\n", rss_gb());
     printf("Expert cache hit rate: %.1f%%  (hit=%llu miss=%llu)\n", tot?100.0*m.hits/tot:0.0,
            (unsigned long long)m.hits, (unsigned long long)m.miss);
     printf("Speed: %.2f tok/s (%.1fs for %d tokens)\n", n_new/dt, dt, n_new);
     free(buf); free(arena);
-    return 0;
+    return oracle_ok?0:1;
 }

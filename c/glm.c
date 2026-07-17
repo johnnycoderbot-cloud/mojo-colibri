@@ -1681,7 +1681,9 @@ static int expert_load(Model *m, int layer, int eid, ESlot *s, int fatal){
     Cfg *c=&m->c; int I=c->moe_inter, D=c->hidden, b=m->ebits;
     char nm[3][288]; const char *suf[3]={"gate_proj","up_proj","down_proj"};
     for(int k=0;k<3;k++) snprintf(nm[k],sizeof(nm[k]),"model.layers.%d.mlp.experts.%d.%s.weight",layer,eid,suf[k]);
-    char qn[300]; snprintf(qn,sizeof(qn),"%s.qs",nm[0]);
+    char qn[300]; size_t qn_len=strnlen(nm[0],sizeof(nm[0]));
+    if(qn_len+4>sizeof(qn)){ if(fatal) exit(1); return -1; }
+    memcpy(qn,nm[0],qn_len); memcpy(qn+qn_len,".qs",4);
     if(!st_has(&m->S,qn)){                       /* fallback: tensori pieni, quantizza a runtime.
                                                   * Reachable ONLY for unquantized models (no .qs);
                                                   * GLM always has .qs, so the pilot never hits it. */
@@ -1693,7 +1695,9 @@ static int expert_load(Model *m, int layer, int eid, ESlot *s, int fatal){
     st_tensor *tw[3], *tq[3];
     for(int k=0;k<3;k++){
         tw[k]=st_find(&m->S,nm[k]);
-        snprintf(qn,sizeof(qn),"%s.qs",nm[k]); tq[k]=st_find(&m->S,qn);
+        qn_len=strnlen(nm[k],sizeof(nm[k]));
+        if(qn_len+4>sizeof(qn)){ if(fatal) exit(1); return -1; }
+        memcpy(qn,nm[k],qn_len); memcpy(qn+qn_len,".qs",4); tq[k]=st_find(&m->S,qn);
         if(!tw[k]||!tq[k]){ fprintf(stderr,"missing %s\n",nm[k]); if(fatal) exit(1); return -1; }
     }
     if(g_disk_split){ /* split load/byte per tipo layer; atomici: expert_load gira anche su OMP/pipe/pilot */
@@ -5765,7 +5769,8 @@ int main(int argc, char **argv){
      * re-exec + tuning path (distinct from the internal COLI_OMP_TUNED sentinel).
      *
      * Must remain the FIRST statement in main(): argv is passed verbatim to execv(). */
-    if(!getenv("COLI_OMP_TUNED") && !getenv("COLI_NO_OMP_TUNE") &&
+    if(!(argc>1 && !strcmp(argv[1],"--capabilities")) &&
+       !getenv("COLI_OMP_TUNED") && !getenv("COLI_NO_OMP_TUNE") &&
        !getenv("COLI_CUDA") && !getenv("COLI_METAL")){
         setenv("OMP_WAIT_POLICY","active",0);  /* keep the team hot across the tiny per-expert matmul regions */
         setenv("GOMP_SPINCOUNT","200000",0);   /* spin briefly, then yield so long disk waits don't burn a core */
@@ -5782,6 +5787,31 @@ int main(int argc, char **argv){
         execv("/proc/curproc/file", argv);         /* returns only on failure -> fall through and run untuned */
         perror("[OMP] execv self-reexec failed, running untuned");
 #endif
+    }
+    if(argc>1 && !strcmp(argv[1],"--capabilities")){
+        printf("{\"cpu\":true,\"vulkan\":%s,\"openvino\":%s,\"metal\":%s,\"cuda\":%s}\n",
+#ifdef COLI_VULKAN
+               "true",
+#else
+               "false",
+#endif
+#ifdef COLI_OPENVINO
+               "true",
+#else
+               "false",
+#endif
+#ifdef COLI_METAL
+               "true",
+#else
+               "false",
+#endif
+#ifdef COLI_CUDA
+               "true"
+#else
+               "false"
+#endif
+        );
+        return 0;
     }
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     if(getenv("I4_ACC512")) g_i4_acc512=atoi(getenv("I4_ACC512"))!=0;

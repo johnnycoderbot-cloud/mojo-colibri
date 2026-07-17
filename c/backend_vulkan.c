@@ -40,6 +40,7 @@ static VkCommandPool g_command_pool;
 static VkCommandBuffer g_command_buffer;
 static HostBuffer g_input, g_output;
 static char g_device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+static VkPhysicalDeviceType g_device_type;
 static int g_available;
 /* The queue, descriptor set, command buffer, and staging buffers are shared.
  * Vulkan requires externally synchronized host access to these objects. */
@@ -69,22 +70,22 @@ static void buffer_destroy(HostBuffer *buffer) {
     memset(buffer, 0, sizeof(*buffer));
 }
 
-static int buffer_create(HostBuffer *buffer, VkDeviceSize size) {
+static int buffer_create_flags(HostBuffer *buffer, VkDeviceSize size,
+                               VkBufferUsageFlags usage,
+                               VkMemoryPropertyFlags properties) {
     memset(buffer, 0, sizeof(*buffer));
     if (size < 4) size = 4;
     size = (size + 3) & ~(VkDeviceSize)3;
     VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
-    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (!vk_success(vkCreateBuffer(g_device, &info, NULL, &buffer->buffer), "create buffer")) return 0;
     VkMemoryRequirements requirements;
     vkGetBufferMemoryRequirements(g_device, buffer->buffer, &requirements);
-    uint32_t type = memory_type(requirements.memoryTypeBits,
-                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    uint32_t type = memory_type(requirements.memoryTypeBits, properties);
     if (type == UINT32_MAX) {
-        fprintf(stderr, "[Vulkan] no coherent host-visible memory type\n");
+        fprintf(stderr, "[Vulkan] no compatible memory type (flags=0x%x)\n", (unsigned)properties);
         buffer_destroy(buffer);
         return 0;
     }
@@ -95,13 +96,53 @@ static int buffer_create(HostBuffer *buffer, VkDeviceSize size) {
         buffer_destroy(buffer);
         return 0;
     }
-    if (!vk_success(vkBindBufferMemory(g_device, buffer->buffer, buffer->memory, 0), "bind buffer") ||
+    if (!vk_success(vkBindBufferMemory(g_device, buffer->buffer, buffer->memory, 0), "bind buffer")) {
+        buffer_destroy(buffer);
+        return 0;
+    }
+    if ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
         !vk_success(vkMapMemory(g_device, buffer->memory, 0, size, 0, &buffer->mapped), "map buffer")) {
         buffer_destroy(buffer);
         return 0;
     }
     buffer->size = size;
     return 1;
+}
+
+static int buffer_create(HostBuffer *buffer, VkDeviceSize size) {
+    return buffer_create_flags(buffer, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+}
+
+static int buffer_upload(HostBuffer *buffer, const void *source, VkDeviceSize size) {
+    if (buffer->mapped) {
+        memcpy(buffer->mapped, source, (size_t)size);
+        return 1;
+    }
+    HostBuffer staging;
+    if (!buffer_create_flags(&staging, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return 0;
+    memcpy(staging.mapped, source, (size_t)size);
+    vkResetCommandBuffer(g_command_buffer, 0);
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    int ok = vk_success(vkBeginCommandBuffer(g_command_buffer, &begin), "begin upload");
+    if (ok) {
+        VkBufferCopy copy = {0, 0, size};
+        vkCmdCopyBuffer(g_command_buffer, staging.buffer, buffer->buffer, 1, &copy);
+        ok = vk_success(vkEndCommandBuffer(g_command_buffer), "end upload");
+    }
+    if (ok) {
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &g_command_buffer;
+        ok = vk_success(vkQueueSubmit(g_queue, 1, &submit, VK_NULL_HANDLE), "submit upload") &&
+             vk_success(vkQueueWaitIdle(g_queue), "wait upload");
+    }
+    buffer_destroy(&staging);
+    return ok;
 }
 
 static int buffer_ensure(HostBuffer *buffer, VkDeviceSize size) {
@@ -112,7 +153,11 @@ static int buffer_ensure(HostBuffer *buffer, VkDeviceSize size) {
 }
 
 static uint32_t *read_shader(size_t *size_out) {
-    const char *paths[3] = {getenv("COLI_VULKAN_SHADER"), "c/backend_vulkan.spv", "backend_vulkan.spv"};
+    const char *automatic = g_device_type == VK_PHYSICAL_DEVICE_TYPE_CPU ?
+                            "backend_vulkan.spv" : "backend_vulkan_fast.spv";
+    char rooted[96];
+    snprintf(rooted, sizeof(rooted), "c/%s", automatic);
+    const char *paths[3] = {getenv("COLI_VULKAN_SHADER"), rooted, automatic};
     for (int index = 0; index < 3; ++index) {
         if (!paths[index] || !*paths[index]) continue;
         FILE *file = fopen(paths[index], "rb");
@@ -220,24 +265,39 @@ extern int coli_vulkan_init(void) {
         free(devices); coli_vulkan_shutdown(); return 0;
     }
     int requested = getenv("COLI_VULKAN_DEVICE") ? atoi(getenv("COLI_VULKAN_DEVICE")) : -1;
-    for (uint32_t device_index = 0; device_index < physical_count && !g_physical; ++device_index) {
+    int allow_software = getenv("COLI_VULKAN_ALLOW_SOFTWARE") ?
+                         atoi(getenv("COLI_VULKAN_ALLOW_SOFTWARE")) != 0 : 1;
+    int best_score = -1;
+    for (uint32_t device_index = 0; device_index < physical_count; ++device_index) {
         if (requested >= 0 && requested != (int)device_index) continue;
+        VkPhysicalDeviceProperties candidate_properties;
+        vkGetPhysicalDeviceProperties(devices[device_index], &candidate_properties);
+        if (!allow_software && candidate_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
         uint32_t family_count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(devices[device_index], &family_count, NULL);
         VkQueueFamilyProperties *families = (VkQueueFamilyProperties *)calloc(family_count, sizeof(*families));
         vkGetPhysicalDeviceQueueFamilyProperties(devices[device_index], &family_count, families);
         for (uint32_t family = 0; family < family_count; ++family) {
             if (families[family].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-                g_physical = devices[device_index];
-                g_queue_family = family;
+                int score = candidate_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 400 :
+                            candidate_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 300 :
+                            candidate_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 200 :
+                            candidate_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_OTHER ? 100 : 10;
+                if (requested >= 0 || score > best_score) {
+                    g_physical = devices[device_index];
+                    g_queue_family = family;
+                    best_score = score;
+                }
                 break;
             }
         }
         free(families);
+        if (requested >= 0 && g_physical) break;
     }
     free(devices);
     if (!g_physical) {
-        fprintf(stderr, "[Vulkan] requested compute device is unavailable\n");
+        fprintf(stderr, "[Vulkan] requested hardware compute device is unavailable"
+                        " (COLI_VULKAN_ALLOW_SOFTWARE=1 enables test devices)\n");
         coli_vulkan_shutdown();
         return 0;
     }
@@ -257,6 +317,7 @@ extern int coli_vulkan_init(void) {
     VkPhysicalDeviceProperties properties;
     vkGetPhysicalDeviceProperties(g_physical, &properties);
     snprintf(g_device_name, sizeof(g_device_name), "%s", properties.deviceName);
+    g_device_type = properties.deviceType;
     if (!create_pipeline()) { coli_vulkan_shutdown(); return 0; }
     g_available = 1;
     fprintf(stderr, "[Vulkan] device %s\n", g_device_name);
@@ -279,7 +340,7 @@ extern void coli_vulkan_shutdown(void) {
     g_physical = VK_NULL_HANDLE; g_device = VK_NULL_HANDLE; g_queue = VK_NULL_HANDLE;
     g_set_layout = VK_NULL_HANDLE; g_pipeline_layout = VK_NULL_HANDLE; g_pipeline = VK_NULL_HANDLE;
     g_descriptor_pool = VK_NULL_HANDLE; g_command_pool = VK_NULL_HANDLE; g_command_buffer = VK_NULL_HANDLE;
-    g_available = 0; g_device_name[0] = 0;
+    g_available = 0; g_device_name[0] = 0; g_device_type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     pthread_mutex_unlock(&g_backend_lock);
 }
 
@@ -306,15 +367,34 @@ static ColiVulkanTensor *tensor_create(const void *weights, const float *scales,
     size_t bytes = weight_bytes(fmt, I, O);
     if (!bytes || !weights || (fmt != 0 && !scales)) return NULL;
     ColiVulkanTensor *tensor = (ColiVulkanTensor *)calloc(1, sizeof(*tensor));
-    if (!tensor || !buffer_create(&tensor->weights, bytes) ||
-        !buffer_create(&tensor->scales, (size_t)O * sizeof(float))) {
+    const VkMemoryPropertyFlags memory = g_device_type == VK_PHYSICAL_DEVICE_TYPE_CPU ?
+        (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) :
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                     (g_device_type == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0 :
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (!tensor || !buffer_create_flags(&tensor->weights, bytes, usage, memory) ||
+        !buffer_create_flags(&tensor->scales, (size_t)O * sizeof(float), usage, memory)) {
         tensor_destroy(tensor);
         return NULL;
     }
-    memset(tensor->weights.mapped, 0, (size_t)tensor->weights.size);
-    memcpy(tensor->weights.mapped, weights, bytes);
-    if (fmt == 0) memset(tensor->scales.mapped, 0, (size_t)O * sizeof(float));
-    else memcpy(tensor->scales.mapped, scales, (size_t)O * sizeof(float));
+    if (!buffer_upload(&tensor->weights, weights, bytes)) {
+        tensor_destroy(tensor);
+        return NULL;
+    }
+    float *zero_scales = NULL;
+    const void *scale_source = scales;
+    if (fmt == 0) {
+        zero_scales = (float *)calloc((size_t)O, sizeof(float));
+        scale_source = zero_scales;
+    }
+    int uploaded = scale_source && buffer_upload(&tensor->scales, scale_source,
+                                                  (VkDeviceSize)O * sizeof(float));
+    free(zero_scales);
+    if (!uploaded) {
+        tensor_destroy(tensor);
+        return NULL;
+    }
     tensor->fmt = fmt; tensor->I = I; tensor->O = O;
     return tensor;
 }
