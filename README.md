@@ -2,6 +2,282 @@
   <img src="assets/colibri.svg" width="500" alt="colibrì — tiny engine, immense model">
 </p>
 
+## Mojo + Colibri portable integration
+
+### What this is
+
+This project connects a local AI engine to a small controller:
+
+- **Colibri** is the C inference engine. It loads converted model weights,
+  manages them in system RAM, and generates tokens.
+- **Mojo** is the controller. It sends prompts to Colibri and receives the
+  response. Mojo does not load the model itself.
+- **Pixi** installs reproducible build and runtime environments.
+
+**NVIDIA hardware and CUDA are not required.** CPU is the default, the default
+environment contains no CUDA packages, and the provided launcher explicitly
+disables Colibri's inherited optional CUDA path.
+
+```text
+Application or prompt
+        |
+        v
+Mojo controller -> local OpenAI-compatible HTTP API -> Colibri
+                                                       |
+                         +-----------------------------+------------------+
+                         |             |               |                  |
+                        CPU          Vulkan         OpenVINO            Metal
+                         |             |               |                  |
+                         +-------------+---------------+------------------+
+                                                       |
+                                                       v
+                                               generated response
+```
+
+The API is the same for every backend, so applications do not need hardware-
+specific Mojo code.
+
+### Browser-native WebGPU
+
+The web interface also has a **WebGPU** workspace for private, local inference
+inside a compatible browser. Its default path embeds the exact Fable Gemma 4
+kernel demo. Apple adapters get the original M4-tuned commit; other adapters get
+the Windows-correctness patch that disables unsafe subgroup kernels. The browser
+downloads and caches the model, compiles WGSL kernels, and runs inference through
+the computer's native GPU API. No Colibri server, Mojo process, CUDA installation,
+or NVIDIA GPU is required for this path.
+
+A second, portable path uses WebLLM for a broader set of small quantized models.
+It automatically selects an FP16-shader model only when the adapter exposes
+`shader-f16`; otherwise it chooses an FP32-shader build. See
+[browser WebGPU](docs/WEBGPU.md) for setup, architecture, measured results, and
+the experimental upstream repository's licensing caveat.
+
+### Backend design
+
+| Backend | Purpose | Current behavior |
+|---|---|---|
+| Native CPU | Universal required baseline | Complete Colibri execution path; selected by default and tested on x86-64 with AVX-512 |
+| Vulkan | Vendor-neutral GPU compute | Standard Khronos compute shader handles f32, int8, int4, and int2 resident MatMul; streaming experts fall back to CPU |
+| OpenVINO | Intel-oriented CPU, GPU, and NPU execution | OpenVINO graphs handle f32, int8, int4, and int2 resident MatMul; streaming experts fall back to CPU |
+| Metal | Apple GPU execution | Existing Colibri Metal backend for macOS and Apple Silicon |
+| Browser WebGPU | No-server local browser inference | Exact Fable Gemma 4 kernels by default; WebLLM portable fallback |
+
+CPU fallback keeps the model functional when an accelerator cannot accept a
+tensor. Vulkan requires a working Vulkan driver for hardware acceleration;
+the Vulkan environment also includes Mesa llvmpipe for portable correctness
+testing. OpenVINO defaults to `CPU`; set `COLI_OPENVINO_DEVICE=GPU` or `NPU`
+only when the matching Intel device and driver are installed.
+
+### Precision is explicit
+
+Colibri distinguishes source precision, packed storage, arithmetic, and the
+accumulator. It never calls INT4 "FP4" or claims a device path that is not
+installed.
+
+| Format | How it is used |
+|---|---|
+| FP32 | Native dense/reference compute and portable accelerator MatMul |
+| BF16 / FP16 | Accepted checkpoint input; expanded to FP32 by the current C loader |
+| FP8 | Accepted by the offline conversion workflow; not treated as FP4 |
+| INT8 | Row-scaled storage; INT8 activations and INT32 accumulation on supported CPU kernels |
+| INT4 | Two integer weights per byte; INT8 activations and INT32 accumulation, with an exact fallback |
+| FP4 E2M1 | Two floating-point weights per byte; group-scaled FP32 reconstruction, including an AVX-512 decoder |
+
+The safe precision is model-dependent. Conversion and kernel support do not
+guarantee model quality, so the conversion verifier measures reconstruction
+error and the real token oracle remains the final gate.
+
+### What problem it solves
+
+Without this integration, users must install compatible tools, choose and
+compile an engine backend, start the server, build API requests, and test each
+layer manually. This project supplies:
+
+- a CPU-first environment with no vendor-specific GPU dependency;
+- separate optional Vulkan and OpenVINO environments;
+- automatic RAM and CPU-thread planning;
+- backend correctness tests independent of model weights;
+- a backend-neutral Mojo client and authenticated IPC smoke test.
+
+Model weights are not included or downloaded automatically. Users still need a
+compatible model converted to Colibri's format and enough RAM or storage for
+it.
+
+### Automatic model routing
+
+The zero-configuration entry point accepts Colibri containers, ONNX, GGUF,
+MLIR/VMFB, and supported repository models. It detects installed adapters,
+rejects incompatible paths, benchmarks comparable choices on first use, caches
+the measured winner for that model and hardware, and falls back after a launch
+failure. CUDA is not required.
+
+On native Windows, install the complete baseline and show the detected paths:
+
+```powershell
+.\scripts\install-ai-runtime.ps1
+.\c\mio_env\Scripts\python.exe .\scripts\auto-route.py adapters
+```
+
+Then give the router a model. ONNX automatically means inference; GGUF and
+Colibri models automatically mean generation:
+
+```powershell
+.\c\mio_env\Scripts\python.exe .\scripts\auto-route.py run D:\AI\Models\model.onnx
+.\c\mio_env\Scripts\python.exe .\scripts\auto-route.py run D:\AI\Models\model.gguf --prompt "Hello"
+```
+
+See [automatic runtime routing](docs/automatic-runtime-routing.md) for the
+architecture, manual overrides, lifecycle planning for training/quantization,
+RAM-first behavior, and the exact boundaries of the optional IREE, MAX/Mojo,
+Windows ML/DirectML, and llama.cpp paths.
+
+The lifecycle planner also has explicit `image-generation` and
+`video-generation` activities. On Windows it installs and selects PyTorch
+DirectML for diffusion denoisers, attention/decoder graphs, and frame-batched
+temporal work when that path passes the installed-device probe; CPU remains the
+fallback and no CUDA package is required.
+
+When physical RAM can safely hold the converted experts, OLMoE automatically
+sizes its per-layer cache to retain all of them. Storage is then used only for
+first-load misses. Smaller machines get an LRU RAM cache and stream only the
+misses. The policy reserves memory for the OS and activations.
+
+### Test without model weights
+
+The default path builds and tests CPU Colibri plus the complete Mojo request
+and response flow:
+
+```bash
+pixi install
+pixi run build-colibri
+pixi run test-colibri
+pixi run check-mojo-client
+pixi run test-ipc
+```
+
+Optional backend correctness tests are isolated from the default environment:
+
+```bash
+pixi install -e vulkan
+pixi run -e vulkan build-colibri-vulkan
+pixi run -e vulkan test-colibri-vulkan
+
+pixi install -e openvino
+pixi run -e openvino build-colibri-openvino
+pixi run -e openvino test-colibri-openvino
+```
+
+Run the integrated stress and placement tools with:
+
+```bash
+pixi run stress-ipc
+pixi run -e openvino stress-openvino
+pixi run -e vulkan stress-vulkan
+pixi run bench-olmoe-kernels
+pixi run -e openvino check-backends --model /path/to/converted-model
+```
+
+The placement report lists actual CPU, RAM, Vulkan, OpenVINO GPU/NPU, Metal,
+and TPU availability. A TPU is optional and requires an explicit Edge TPU or
+remote adapter; this repository does not silently route data to a cloud TPU.
+
+On macOS, build the existing Metal backend with:
+
+```bash
+make -C c clean
+make -C c glm METAL=1 ARCH=native
+```
+
+### Use a real model
+
+Build one backend, set the model directory, and launch its environment. For
+the default CPU path:
+
+```bash
+export COLI_MODEL=/path/to/colibri-model
+export COLI_API_KEY=choose-a-private-key
+export COLIBRI_BACKEND=cpu
+pixi run start-colibri
+```
+
+For Vulkan or OpenVINO, use the corresponding build and environment:
+
+```bash
+export COLIBRI_BACKEND=vulkan
+pixi run -e vulkan start-colibri
+
+# Or:
+export COLIBRI_BACKEND=openvino
+export COLI_OPENVINO_DEVICE=CPU
+pixi run -e openvino start-colibri
+```
+
+On this RTX 3070 profile, the native Windows Vulkan build automatically uses the
+tuned packed-INT8 subgroup kernel and falls back to the portable shader if its
+capabilities or asset are unavailable. Other cards stay portable until their
+kernel is measured. To generate a correctness-gated custom shader, run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\scripts\tune-vulkan.ps1 -Repeats 5 -KeepArtifacts
+```
+
+The command reports the exact `COLI_VULKAN_SHADER` value to use; it does not
+silently overwrite the runtime profile.
+
+The RTX 3070 campaign selected WG256 and measured +31.6% on the weighted decode
+expert mix and +52.1% on an S16 batched matrix fixture. Current OLMoE prefill
+does not yet batch expert calls. These are matrix-kernel gains, not token-rate
+claims; methodology and stress results are in the
+[native RTX 3070 Vulkan report](docs/experiments/rtx3070-vulkan-tuning-2026-07-17.md).
+
+OLMoE can also test an experimental resident Vulkan expert tier. It is kept
+opt-in because, after passing the 12/12 greedy-token oracle, its warm generation
+time on this machine was statistically tied with the exact CPU path. The GPU
+path is useful for continued tuning and for systems with a weaker CPU, but it
+is not presented as an automatic speedup:
+
+```powershell
+$env:SNAP = 'D:\path\to\OLMoE-colibri-int8'
+$env:COLI_OLMOE_VULKAN = '1'
+$env:COLI_VULKAN_SHADER_DIR = (Resolve-Path .\c).Path
+.\c\olmoe.exe 64 int8 .\ref.json
+```
+
+`COLI_VULKAN_EXPERTS` controls the number of resident expert triplets and
+defaults to 64. Increase it only after checking free VRAM; the correctness gate
+and per-projection CPU fallback remain active.
+
+In a second terminal, send a prompt with Mojo:
+
+```bash
+export COLI_API_KEY=choose-a-private-key
+export COLIBRI_PROMPT='Explain mixture-of-experts models in simple terms.'
+pixi run run-mojo-client
+```
+
+For OLMoE precision experiments, convert and verify expert weights explicitly:
+
+```bash
+python c/tools/convert_olmoe.py --model /path/to/OLMoE --out /path/to/olmoe-int8 \
+  --expert-format int8
+python c/tools/convert_olmoe.py --model /path/to/OLMoE --out /path/to/olmoe-fp4 \
+  --expert-format fp4-e2m1 --group-size 128
+python c/tools/verify_olmoe_conversion.py --source /path/to/OLMoE \
+  --converted /path/to/olmoe-fp4
+
+SNAP=/path/to/olmoe-fp4 c/olmoe auto auto /path/to/ref.json
+```
+
+`auto auto` means automatic RAM-cache capacity and the format declared by the
+container. The OLMoE executable currently consumes token-ID oracle fixtures;
+the persistent text/OpenAI API path still uses the main Colibri engine.
+
+Keep the default loopback host unless the API is intentionally secured for
+network access. See [Mojo + Colibri local IPC](docs/mojo-colibri-ipc.md) for
+detailed setup and validation.
+
 **Tiny engine, immense model.** Run **GLM-5.2 (744B-parameter MoE)** on a consumer machine with ~25 GB of RAM — in pure C, with zero dependencies, by streaming experts from disk.
 
 Colibrì is a lightweight, quality-preserving MoE runtime that treats VRAM,

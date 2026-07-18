@@ -1,0 +1,6 @@
+[submodule "web/public/fable-gemma"]
+	path = web/public/fable-gemma
+	url = https://huggingface.co/spaces/webml-community/gemma-4-webgpu-kernels
+[submodule "web/public/fable-gemma-fast"]
+	path = web/public/fable-gemma-fast
+	url = https://huggingface.co/spaces/webml-community/gemma-4-webgpu-kernels

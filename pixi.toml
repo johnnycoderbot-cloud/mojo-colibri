@@ -1,0 +1,51 @@
+[workspace]
+channels = ["https://conda.modular.com/max", "conda-forge"]
+name = "enterprise-ai"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks]
+build-colibri = "make -C c glm ARCH=native"
+build-colibri-metal = "bash scripts/build-colibri-metal.sh"
+build-colibri-openvino = "bash scripts/build-colibri-openvino.sh"
+build-colibri-vulkan = "bash scripts/build-colibri-vulkan.sh"
+test-colibri = "make -C c test-c ARCH=native"
+test-colibri-openvino = "bash scripts/test-colibri-openvino.sh"
+test-colibri-vulkan = "bash scripts/test-colibri-vulkan.sh"
+check-mojo-client = "mojo build mojo/colibri_client.mojo -o .pixi/colibri-client"
+check-backends = "python scripts/detect-backends.py"
+check-ai-adapters = "python scripts/auto-route.py adapters"
+plan-ai = "python scripts/ai-pipeline.py plan"
+stress-ai = "python scripts/stress-ai-lifecycle.py --seconds 3"
+stress-ipc = "python scripts/stress-ipc.py --spawn-mock --requests 5000 --concurrency 64"
+stress-openvino = "bash scripts/stress-portable-backends.sh openvino --seconds 5 --threads 8 --lifecycle 25 --resident 32"
+stress-vulkan = "bash scripts/stress-portable-backends.sh vulkan --seconds 5 --threads 8 --lifecycle 25 --resident 32"
+bench-olmoe-kernels = "bash scripts/benchmark-olmoe-kernels.sh"
+run-mojo-client = "mojo mojo/colibri_client.mojo"
+start-colibri = "bash scripts/start-colibri.sh"
+test-ipc = "bash scripts/test-ipc.sh"
+
+[dependencies]
+mojo = ">=1.0.0b2,<2"
+python = ">=3.10,<3.15"
+
+[feature.openvino.dependencies]
+openvino = ">=2026.2,<2027"
+
+[feature.vulkan.dependencies]
+glslang = ">=16,<17"
+libvulkan-loader = ">=1.4,<2"
+mesalib = ">=26,<27"
+vulkan-headers = ">=1.3,<2"
+
+[feature.max.dependencies]
+modular = "*"
+
+[feature.max.tasks]
+check-max = "max --version"
+
+[environments]
+default = []
+openvino = ["openvino"]
+vulkan = ["vulkan"]
+max = ["max"]

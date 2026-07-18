@@ -1,0 +1,7 @@
+# Native Windows graph path. DirectML uses the installed DirectX 12 driver;
+# neither this file nor the router installs CUDA.
+numpy>=1.26,<3
+onnx==1.22.0
+onnxruntime-directml==1.23.0
+# Native DirectML training and diffusion/media framework adapter.
+torch-directml==0.2.5.dev240914; python_version < "3.13"

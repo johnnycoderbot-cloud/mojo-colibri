@@ -67,4 +67,17 @@ c/bench/
 c/tests/test_decode_batch
 c/tests/test_i4_acc512
 c/tests/test_idot
+c/tests/test_kv_alloc
 c/tests/test_uring
+c/backend_vulkan.spv
+c/backend_vulkan_fast.spv
+c/backend_vulkan_subgroup.spv
+c/.vulkan-tuning/
+c/backend_vulkan.o
+c/stress-vulkan.o
+c/glm-debug.o
+c/backend_vulkan_test
+c/backend_openvino_test
+# pixi environments
+.pixi/*
+!.pixi/config.toml

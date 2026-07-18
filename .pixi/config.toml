@@ -1,0 +1,3 @@
+# Mojo's CPython bridge currently mishandles spaces in its environment path.
+# Let Pixi place this project's environment in its space-free detached cache.
+detached-environments = true

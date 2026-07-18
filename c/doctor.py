@@ -7,6 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from hardware import (discover_hardware, engine_capabilities, select_backend)
 from resource_plan import GB, build_plan, discover_gpus, format_plan, memory_available
 
 
@@ -33,7 +34,7 @@ def cuda_linkage(engine_path):
 
 def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
                engine_path, available_memory=None, available_disk=None, gpus=None,
-               linkage=None):
+               linkage=None, inventory=None, capabilities=None, backend="auto"):
     """Collect a complete report. No model payload, engine, or CUDA context is loaded."""
     model = Path(model).expanduser().resolve()
     checks = []
@@ -79,6 +80,38 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
         checks.append(_check("engine.binary", "fail", "engine exists but is not executable", path=str(engine)))
     else:
         checks.append(_check("engine.binary", "fail", "engine is not built", path=str(engine)))
+
+    # Fixture-driven legacy tests pass ``gpus`` explicitly. Native calls leave
+    # it unset and receive the complete vendor-neutral inventory.
+    native_inventory = inventory
+    if native_inventory is None and gpus is None:
+        native_inventory = discover_hardware()
+    execution = None
+    if native_inventory is not None:
+        capabilities = engine_capabilities(engine) if capabilities is None else capabilities
+        physical = [gpu for gpu in native_inventory["gpus"] if not gpu.get("software")]
+        checks.append(_check(
+            "accelerator.inventory", "pass" if physical else "skip",
+            (f"detected {len(physical)} physical GPU(s)" if physical else
+             "no physical GPU detected; CPU remains available"),
+            devices=[{"name": gpu["name"], "backends": gpu.get("backends", [])} for gpu in physical],
+        ))
+        try:
+            execution = select_backend(native_inventory, capabilities, backend)
+            hardware_choice = select_backend(
+                native_inventory, {"cpu": True, "vulkan": True, "openvino": True,
+                                   "metal": True, "cuda": False}, backend)
+            gap = execution["backend"] != hardware_choice["backend"]
+            checks.append(_check(
+                "accelerator.selection", "warn" if gap else "pass",
+                (f"selected {execution['backend']}: {execution['reason']}" if not gap else
+                 f"hardware supports {hardware_choice['backend']}, but this engine binary selects "
+                 f"{execution['backend']}; rebuild with the hardware backend"),
+                selected=execution, hardware_recommended=hardware_choice,
+                engine_capabilities=capabilities,
+            ))
+        except ValueError as error:
+            checks.append(_check("accelerator.selection", "fail", str(error)))
 
     available_memory = memory_available() if available_memory is None else available_memory
     detected_gpus = discover_gpus() if gpus is None else list(gpus)
@@ -142,7 +175,8 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
     statuses = {item["status"] for item in checks}
     status = "error" if "fail" in statuses else "warning" if "warn" in statuses else "ok"
     return {"schema_version": 1, "status": status, "model": str(model),
-            "checks": checks, "plan": plan}
+            "checks": checks, "plan": plan, "hardware": native_inventory,
+            "execution": execution}
 
 
 def format_doctor(report):

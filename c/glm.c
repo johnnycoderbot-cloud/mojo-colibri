@@ -67,6 +67,14 @@ static int g_metal_gemm_min=16;   /* COLI_METAL_GEMM_MIN: min rows to send a mat
 static const int *g_pre_idx; static const float *g_pre_w; static const int *g_pre_keff;
 static const float *g_pre_sh;   /* output dello shared expert gia' calcolato su GPU */
 #endif
+#ifdef COLI_VULKAN
+#include "backend_vulkan.h"
+static int g_vulkan_enabled;
+#endif
+#ifdef COLI_OPENVINO
+#include "backend_openvino.h"
+static int g_openvino_enabled;
+#endif
 #ifdef __AVX2__
 #include <immintrin.h>
 static inline float hsum256(__m256 v){            /* somma orizzontale di 8 float */
@@ -107,7 +115,14 @@ typedef struct {
 #ifdef COLI_CUDA
     ColiCudaTensor *cuda;
 #endif
+#ifdef COLI_VULKAN
+    ColiVulkanTensor *vulkan;
+#endif
+#ifdef COLI_OPENVINO
+    ColiOpenVinoTensor *openvino;
+#endif
     int cuda_eligible, cuda_failed, cuda_device;  /* resident tensor, never a reused expert slot */
+    int accel_eligible, vulkan_failed, openvino_failed;
 } QT;
 static int64_t qt_bytes(const QT *t){    /* byte residenti del tensore */
     int64_t n=(int64_t)t->O*t->I;
@@ -985,6 +1000,24 @@ static void matmul_qt_ex(float *y, const float *x, QT *w, int S, int allow_idot)
         if(coli_metal_gemm(y,x,wp,w->s,w->fmt,S,w->I,w->O)) return;
     }
 #endif
+#ifdef COLI_OPENVINO
+    if(g_openvino_enabled && w->accel_eligible && !w->openvino_failed && !omp_in_parallel()){
+        const void *weights = w->fmt==0 ? (const void*)w->qf
+                            : w->fmt==1 ? (const void*)w->q8 : (const void*)w->q4;
+        if(coli_openvino_matmul(&w->openvino,y,x,weights,w->s,w->fmt,S,w->I,w->O)) return;
+        w->openvino_failed=1;
+        fprintf(stderr,"[OpenVINO] tensor [%d,%d] disabled after an error; falling back to CPU\n",w->O,w->I);
+    }
+#endif
+#ifdef COLI_VULKAN
+    if(g_vulkan_enabled && w->accel_eligible && !w->vulkan_failed && !omp_in_parallel()){
+        const void *weights = w->fmt==0 ? (const void*)w->qf
+                            : w->fmt==1 ? (const void*)w->q8 : (const void*)w->q4;
+        if(coli_vulkan_matmul(&w->vulkan,y,x,weights,w->s,w->fmt,S,w->I,w->O)) return;
+        w->vulkan_failed=1;
+        fprintf(stderr,"[Vulkan] tensor [%d,%d] disabled after an error; falling back to CPU\n",w->O,w->I);
+    }
+#endif
 #ifdef COLI_CUDA
     /* The CUDA backend owns persistent copies only for model-resident tensors.
      * Streaming expert slots are reused for different IDs and must never enter
@@ -1359,6 +1392,7 @@ static void qt_from_disk(Model *m, const char *name, int O, int I, int bits, int
 }
 static QT qt_load(Model *m, const char *name, int O, int I, int bits){
     QT t; memset(&t,0,sizeof(t)); qt_from_disk(m,name,O,I,bits,0,&t);
+    t.accel_eligible=1;  /* model-resident tensor; streaming expert slots stay on CPU */
 #ifdef COLI_CUDA
     if(g_cuda_enabled&&g_cuda_dense){
         t.cuda_eligible=1;
@@ -1647,7 +1681,9 @@ static int expert_load(Model *m, int layer, int eid, ESlot *s, int fatal){
     Cfg *c=&m->c; int I=c->moe_inter, D=c->hidden, b=m->ebits;
     char nm[3][288]; const char *suf[3]={"gate_proj","up_proj","down_proj"};
     for(int k=0;k<3;k++) snprintf(nm[k],sizeof(nm[k]),"model.layers.%d.mlp.experts.%d.%s.weight",layer,eid,suf[k]);
-    char qn[300]; snprintf(qn,sizeof(qn),"%s.qs",nm[0]);
+    char qn[300]; size_t qn_len=strnlen(nm[0],sizeof(nm[0]));
+    if(qn_len+4>sizeof(qn)){ if(fatal) exit(1); return -1; }
+    memcpy(qn,nm[0],qn_len); memcpy(qn+qn_len,".qs",4);
     if(!st_has(&m->S,qn)){                       /* fallback: tensori pieni, quantizza a runtime.
                                                   * Reachable ONLY for unquantized models (no .qs);
                                                   * GLM always has .qs, so the pilot never hits it. */
@@ -1659,7 +1695,9 @@ static int expert_load(Model *m, int layer, int eid, ESlot *s, int fatal){
     st_tensor *tw[3], *tq[3];
     for(int k=0;k<3;k++){
         tw[k]=st_find(&m->S,nm[k]);
-        snprintf(qn,sizeof(qn),"%s.qs",nm[k]); tq[k]=st_find(&m->S,qn);
+        qn_len=strnlen(nm[k],sizeof(nm[k]));
+        if(qn_len+4>sizeof(qn)){ if(fatal) exit(1); return -1; }
+        memcpy(qn,nm[k],qn_len); memcpy(qn+qn_len,".qs",4); tq[k]=st_find(&m->S,qn);
         if(!tw[k]||!tq[k]){ fprintf(stderr,"missing %s\n",nm[k]); if(fatal) exit(1); return -1; }
     }
     if(g_disk_split){ /* split load/byte per tipo layer; atomici: expert_load gira anche su OMP/pipe/pilot */
@@ -5731,7 +5769,8 @@ int main(int argc, char **argv){
      * re-exec + tuning path (distinct from the internal COLI_OMP_TUNED sentinel).
      *
      * Must remain the FIRST statement in main(): argv is passed verbatim to execv(). */
-    if(!getenv("COLI_OMP_TUNED") && !getenv("COLI_NO_OMP_TUNE") &&
+    if(!(argc>1 && !strcmp(argv[1],"--capabilities")) &&
+       !getenv("COLI_OMP_TUNED") && !getenv("COLI_NO_OMP_TUNE") &&
        !getenv("COLI_CUDA") && !getenv("COLI_METAL")){
         setenv("OMP_WAIT_POLICY","active",0);  /* keep the team hot across the tiny per-expert matmul regions */
         setenv("GOMP_SPINCOUNT","200000",0);   /* spin briefly, then yield so long disk waits don't burn a core */
@@ -5748,6 +5787,31 @@ int main(int argc, char **argv){
         execv("/proc/curproc/file", argv);         /* returns only on failure -> fall through and run untuned */
         perror("[OMP] execv self-reexec failed, running untuned");
 #endif
+    }
+    if(argc>1 && !strcmp(argv[1],"--capabilities")){
+        printf("{\"cpu\":true,\"vulkan\":%s,\"openvino\":%s,\"metal\":%s,\"cuda\":%s}\n",
+#ifdef COLI_VULKAN
+               "true",
+#else
+               "false",
+#endif
+#ifdef COLI_OPENVINO
+               "true",
+#else
+               "false",
+#endif
+#ifdef COLI_METAL
+               "true",
+#else
+               "false",
+#endif
+#ifdef COLI_CUDA
+               "true"
+#else
+               "false"
+#endif
+        );
+        return 0;
     }
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     if(getenv("I4_ACC512")) g_i4_acc512=atoi(getenv("I4_ACC512"))!=0;
@@ -5887,6 +5951,12 @@ int main(int argc, char **argv){
     if(getenv("SERVE") && (kv_slot_count()<1 || kv_slot_count()>16)){
         fprintf(stderr,"KV_SLOTS must be between 1 and 16\n"); return 2;
     }
+    const char *requested_backend=getenv("COLI_BACKEND");
+    if(!requested_backend||!*requested_backend) requested_backend="cpu";
+    if(strcmp(requested_backend,"cpu")&&strcmp(requested_backend,"metal")&&
+       strcmp(requested_backend,"vulkan")&&strcmp(requested_backend,"openvino")){
+        fprintf(stderr,"COLI_BACKEND must be cpu, metal, vulkan, or openvino\n"); return 2;
+    }
 #ifdef COLI_CUDA
     if(getenv("COLI_CUDA") && atoi(getenv("COLI_CUDA"))){
         const char *one=getenv("COLI_GPU"), *many=getenv("COLI_GPUS");
@@ -5922,8 +5992,34 @@ int main(int argc, char **argv){
         return 2;
     }
 #endif
+#ifdef COLI_OPENVINO
+    if(!strcmp(requested_backend,"openvino")){
+        g_openvino_enabled=coli_openvino_init();
+        if(!g_openvino_enabled){ fprintf(stderr,"[OpenVINO] requested backend is unavailable\n"); return 2; }
+        fprintf(stderr,"[OpenVINO] mode: model-resident quantized tensors on %s; streaming experts use CPU fallback\n",
+                coli_openvino_device());
+    }
+#else
+    if(!strcmp(requested_backend,"openvino")){
+        fprintf(stderr,"OpenVINO was requested, but this binary has no OpenVINO backend; rebuild with: make OPENVINO=1\n");
+        return 2;
+    }
+#endif
+#ifdef COLI_VULKAN
+    if(!strcmp(requested_backend,"vulkan")){
+        g_vulkan_enabled=coli_vulkan_init();
+        if(!g_vulkan_enabled){ fprintf(stderr,"[Vulkan] requested backend is unavailable\n"); return 2; }
+        fprintf(stderr,"[Vulkan] mode: model-resident quantized tensors on %s; streaming experts use CPU fallback\n",
+                coli_vulkan_device());
+    }
+#else
+    if(!strcmp(requested_backend,"vulkan")){
+        fprintf(stderr,"Vulkan was requested, but this binary has no Vulkan backend; rebuild with: make VULKAN=1\n");
+        return 2;
+    }
+#endif
 #ifdef COLI_METAL
-    if(getenv("COLI_METAL") && atoi(getenv("COLI_METAL"))){
+    if(!strcmp(requested_backend,"metal") || (getenv("COLI_METAL") && atoi(getenv("COLI_METAL")))){
         g_metal_enabled = coli_metal_init();
         if(!g_metal_enabled){ fprintf(stderr,"[METAL] backend requested but not available\n"); return 2; }
         fprintf(stderr,"[METAL] mode: batched routed experts on GPU (unified-memory zero-copy)\n");
@@ -5931,7 +6027,7 @@ int main(int argc, char **argv){
         if(getenv("COLI_METAL_GEMM_MIN")) g_metal_gemm_min=atoi(getenv("COLI_METAL_GEMM_MIN"));
     }
 #else
-    if(getenv("COLI_METAL") && atoi(getenv("COLI_METAL"))){
+    if(!strcmp(requested_backend,"metal") || (getenv("COLI_METAL") && atoi(getenv("COLI_METAL")))){
         fprintf(stderr,"METAL was requested, but this binary has no Metal backend; rebuild with: make METAL=1\n");
         return 2;
     }

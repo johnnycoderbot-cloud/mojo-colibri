@@ -1,0 +1,108 @@
+#version 450
+
+/* Hardware path: one workgroup cooperatively computes each output.
+ * Software Vulkan stays on backend_vulkan.comp because wide workgroups can be
+ * slower or unsupported in JIT software drivers. The define is intentionally
+ * tunable so the same correctness-gated benchmark can calibrate a device. */
+#ifndef COLI_VULKAN_LOCAL_SIZE
+#define COLI_VULKAN_LOCAL_SIZE 64
+#endif
+#ifndef COLI_VULKAN_VECTOR_INT8
+#define COLI_VULKAN_VECTOR_INT8 0
+#endif
+#ifndef COLI_VULKAN_USE_SUBGROUPS
+#define COLI_VULKAN_USE_SUBGROUPS 0
+#endif
+#if COLI_VULKAN_USE_SUBGROUPS
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+layout(local_size_x = COLI_VULKAN_LOCAL_SIZE) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer { float values[]; } input_data;
+layout(set = 0, binding = 1, std430) readonly buffer WeightBuffer { uint values[]; } weight_data;
+layout(set = 0, binding = 2, std430) readonly buffer ScaleBuffer { float values[]; } scale_data;
+layout(set = 0, binding = 3, std430) writeonly buffer OutputBuffer { float values[]; } output_data;
+
+layout(push_constant) uniform Parameters {
+    uint S; uint I; uint O; uint fmt; uint row_bytes; uint groups_x;
+} params;
+
+shared float partial[COLI_VULKAN_LOCAL_SIZE];
+
+uint load_byte(uint offset) {
+    uint word = weight_data.values[offset >> 2];
+    return (word >> ((offset & 3u) * 8u)) & 255u;
+}
+
+float load_weight(uint row, uint column) {
+    if (params.fmt == 0u) return uintBitsToFloat(weight_data.values[row * params.I + column]);
+    if (params.fmt == 1u) {
+        uint raw = load_byte(row * params.row_bytes + column);
+        int value = int(raw); if (value >= 128) value -= 256;
+        return float(value) * scale_data.values[row];
+    }
+    if (params.fmt == 2u) {
+        uint raw = load_byte(row * params.row_bytes + (column >> 1));
+        return float(int((raw >> ((column & 1u) * 4u)) & 15u) - 8) * scale_data.values[row];
+    }
+    uint raw = load_byte(row * params.row_bytes + (column >> 2));
+    return float(int((raw >> ((column & 3u) * 2u)) & 3u) - 2) * scale_data.values[row];
+}
+
+void main() {
+    uint index = gl_WorkGroupID.y * params.groups_x + gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint total = params.S * params.O;
+    float sum = 0.0;
+    if (index < total) {
+        uint sample_index = index / params.O;
+        uint row = index - sample_index * params.O;
+#if COLI_VULKAN_VECTOR_INT8
+        /* OLMoE's row-scaled INT8 matrices have four-byte-aligned rows.  Four
+         * adjacent weights can therefore share one storage-buffer load.  Keep
+         * the scalar path for odd test shapes and every other format. */
+        if (params.fmt == 1u && (params.I & 3u) == 0u) {
+            uint input_offset = sample_index * params.I;
+            uint weight_offset = row * params.I;
+            float scale = scale_data.values[row];
+            for (uint column = lane * 4u; column < params.I;
+                 column += COLI_VULKAN_LOCAL_SIZE * 4u) {
+                uint packed = weight_data.values[(weight_offset + column) >> 2u];
+                ivec4 quantized = ivec4(
+                    int(packed & 255u),
+                    int((packed >> 8u) & 255u),
+                    int((packed >> 16u) & 255u),
+                    int((packed >> 24u) & 255u));
+                quantized -= ivec4(greaterThanEqual(quantized, ivec4(128))) * 256;
+                vec4 activation = vec4(
+                    input_data.values[input_offset + column],
+                    input_data.values[input_offset + column + 1u],
+                    input_data.values[input_offset + column + 2u],
+                    input_data.values[input_offset + column + 3u]);
+                sum += dot(activation, vec4(quantized)) * scale;
+            }
+        } else
+#endif
+        for (uint column = lane; column < params.I; column += COLI_VULKAN_LOCAL_SIZE)
+            sum += input_data.values[sample_index * params.I + column] * load_weight(row, column);
+    }
+#if COLI_VULKAN_USE_SUBGROUPS
+    float subgroup_sum = subgroupAdd(sum);
+    if (subgroupElect()) partial[gl_SubgroupID] = subgroup_sum;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        float workgroup_sum = gl_SubgroupInvocationID < gl_NumSubgroups
+            ? partial[gl_SubgroupInvocationID] : 0.0;
+        workgroup_sum = subgroupAdd(workgroup_sum);
+        if (subgroupElect() && index < total) output_data.values[index] = workgroup_sum;
+    }
+#else
+    partial[lane] = sum;
+    barrier();
+    for (uint width = COLI_VULKAN_LOCAL_SIZE / 2u; width > 0u; width >>= 1u) {
+        if (lane < width) partial[lane] += partial[lane + width];
+        barrier();
+    }
+    if (lane == 0u && index < total) output_data.values[index] = partial[0];
+#endif
+}

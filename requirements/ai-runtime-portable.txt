@@ -1,0 +1,5 @@
+# Portable CPU graph path for Linux and macOS. Additional vendor-neutral
+# execution providers can be installed separately and are discovered at run time.
+numpy>=1.26,<3
+onnx==1.22.0
+onnxruntime==1.23.0

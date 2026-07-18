@@ -1,0 +1,70 @@
+#version 450
+
+/* One output per workgroup keeps the reference kernel portable even on
+ * software Vulkan implementations. Hardware-tuned shaders can be supplied
+ * with COLI_VULKAN_SHADER without weakening the compatible default. */
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer {
+    float values[];
+} input_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer WeightBuffer {
+    uint values[];
+} weight_data;
+
+layout(set = 0, binding = 2, std430) readonly buffer ScaleBuffer {
+    float values[];
+} scale_data;
+
+layout(set = 0, binding = 3, std430) writeonly buffer OutputBuffer {
+    float values[];
+} output_data;
+
+layout(push_constant) uniform Parameters {
+    uint S;
+    uint I;
+    uint O;
+    uint fmt;
+    uint row_bytes;
+    uint groups_x;
+} params;
+
+uint load_byte(uint offset) {
+    uint word = weight_data.values[offset >> 2];
+    return (word >> ((offset & 3u) * 8u)) & 255u;
+}
+
+float load_weight(uint row, uint column) {
+    if (params.fmt == 0u) {
+        return uintBitsToFloat(weight_data.values[row * params.I + column]);
+    }
+    if (params.fmt == 1u) {
+        uint raw = load_byte(row * params.row_bytes + column);
+        int value = int(raw);
+        if (value >= 128) value -= 256;
+        return float(value) * scale_data.values[row];
+    }
+    if (params.fmt == 2u) {
+        uint raw = load_byte(row * params.row_bytes + (column >> 1));
+        int value = int((raw >> ((column & 1u) * 4u)) & 15u) - 8;
+        return float(value) * scale_data.values[row];
+    }
+    uint raw = load_byte(row * params.row_bytes + (column >> 2));
+    int value = int((raw >> ((column & 3u) * 2u)) & 3u) - 2;
+    return float(value) * scale_data.values[row];
+}
+
+void main() {
+    uint group = gl_WorkGroupID.y * params.groups_x + gl_WorkGroupID.x;
+    uint index = group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    uint total = params.S * params.O;
+    if (index >= total) return;
+    uint sample_index = index / params.O;
+    uint row = index - sample_index * params.O;
+    float sum = 0.0;
+    for (uint column = 0u; column < params.I; ++column) {
+        sum += input_data.values[sample_index * params.I + column] * load_weight(row, column);
+    }
+    output_data.values[index] = sum;
+}
