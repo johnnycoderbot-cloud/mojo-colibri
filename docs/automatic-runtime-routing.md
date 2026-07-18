@@ -58,6 +58,15 @@ is larger than the computation; calibration is allowed to choose CPU.
 | GGUF | Current upstream llama.cpp | llama.cpp CPU layers | Vulkan/Metal/SYCL builds are detected from the binary rather than assumed. |
 | MLIR / VMFB | IREE Vulkan or LLVM-CPU when its compiler and runner CLIs are installed | another compatible runtime, if any | Experimental opt-in adapter; IREE does not provide a Direct3D backend here. |
 | supported repository model | MAX Engine when installed on a supported OS | format-specific runtime | MAX/Mojo remains optional. Native Windows uses Colibri/ONNX/llama.cpp instead of requiring WSL. |
+| Browser model | Fable Gemma 4 custom WebGPU kernels | WebLLM portable model catalog | Runs inside the browser with no local inference server. The browser and WebGPU adapter control device access. |
+
+The browser route is selected in the web interface and is intentionally separate
+from the native CLI router. Browser security does not allow the native router to
+take over arbitrary web workloads, and the web page cannot schedule unrelated
+desktop applications. Within the WebGPU workspace, the exact Fable kernel path
+is the default. Apple adapters receive the original M4-tuned commit; other
+adapters receive the correctness-patched profile. The portable WebLLM path then
+chooses a compatible shader variant from the detected adapter features.
 
 DirectML is a supported native Windows compatibility path, but Microsoft now
 recommends Windows ML for new Windows deployment work and keeps DirectML in

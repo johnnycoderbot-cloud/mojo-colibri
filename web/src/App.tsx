@@ -31,6 +31,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { getHealth, listModels, streamChat, type ChatMessage, type HealthResponse, type StreamChatResult } from "@/lib/api"
 import { activeRequests, supportsCacheSlots } from "@/lib/runtime"
 import { Brain } from "./Brain"
+import { WebGpuHub } from "./WebGpuHub"
 import { persistPublicSettings, stored } from "@/lib/storage"
 import { cn } from "@/lib/utils"
 
@@ -44,7 +45,9 @@ export default function App() {
   // When the page is served by the engine itself (coli web), same-origin is the
   // right default: no CORS, no manual endpoint editing. The Vite dev server
   // (port 5173) keeps the classic default.
-  const servedByEngine = typeof window !== "undefined" && window.location.port !== "5173" && window.location.protocol.startsWith("http")
+  // `coli web` defaults to port 8000. Do not mistake Vite preview, GitHub
+  // Pages, or another static host for the inference server and auto-probe it.
+  const servedByEngine = typeof window !== "undefined" && window.location.port === "8000" && window.location.protocol.startsWith("http")
   const defaultBase = servedByEngine ? `${window.location.origin}/v1` : "http://127.0.0.1:8000/v1"
   const [baseUrl, setBaseUrl] = useState(() => {
     const saved = stored(localStorage, "colibri.baseUrl", defaultBase)
@@ -73,7 +76,7 @@ export default function App() {
   const [totalTokens, setTotalTokens] = useState({ prompt: 0, completion: 0 })
   const [connecting, setConnecting] = useState(false)
   const [connected, setConnected] = useState(false)
-  const [view, setView] = useState<"chat" | "brain">("chat")
+  const [view, setView] = useState<"chat" | "brain" | "webgpu">("chat")
   const [error, setError] = useState("")
   const autoConnected = useRef(false)
   const abortRef = useRef<AbortController | null>(null)
@@ -310,12 +313,14 @@ export default function App() {
 
       <main className="chat-panel">
         <header className="topbar">
-          <div><span className="eyebrow">ACTIVE MODEL</span><strong>{model}</strong></div>
+          <div><span className="eyebrow">ACTIVE MODEL</span><strong>{view === "webgpu" ? "Automatic browser WebGPU" : model}</strong></div>
           <div className="view-tabs">
             <button className={view === "chat" ? "active" : ""} onClick={() => setView("chat")}><MessageSquareText className="size-3.5" /> Chat</button>
             <button className={view === "brain" ? "active" : ""} onClick={() => setView("brain")}><BrainCircuit className="size-3.5" /> Brain</button>
+            <button className={view === "webgpu" ? "active" : ""} onClick={() => setView("webgpu")}><MonitorDot className="size-3.5" /> WebGPU</button>
           </div>
           <div className="top-actions">
+            {view === "chat" ? <>
               {loading && tokenCount > 0 ? <Badge className="badge-live"><Zap className="size-3 flash" /> {tokenCount} tokens</Badge> : null}
               {!loading && tokPerSec != null ? <Badge className="badge-speed"><Gauge className="size-3" /> {tokPerSec.toFixed(1)} tok/s</Badge> : null}
               {!loading && ttft != null ? <Badge><Timer className="size-3" /> TTFT {(ttft/1000).toFixed(1)}s</Badge> : null}
@@ -323,10 +328,11 @@ export default function App() {
               {lastRun?.queueWaitMs != null ? <Badge><Clock className="size-3" /> queue {Math.round(lastRun.queueWaitMs)}ms</Badge> : null}
               <Badge><MonitorDot className="size-3" /> slot {cacheSlot + 1}</Badge>
               <Button variant="ghost" size="sm" onClick={() => { updateMessages([]); setTokPerSec(null); setTtft(null); setTokenCount(0); setTotalTokens({prompt:0,completion:0}) }} disabled={!messages.length || loading}><Trash2 className="size-3.5" /> Clear</Button>
+            </> : <Badge><MonitorDot className="size-3" /> {view === "webgpu" ? "client-side" : "model map"}</Badge>}
             </div>
         </header>
 
-        {view === "brain" ? <Brain baseUrl={baseUrl} apiKey={apiKey} connected={connected} /> : <>
+        {view === "brain" ? <Brain baseUrl={baseUrl} apiKey={apiKey} connected={connected} /> : view === "webgpu" ? <WebGpuHub /> : <>
 
         <div className="conversation">
           {!messages.length ? (

@@ -37,6 +37,22 @@ Mojo controller -> local OpenAI-compatible HTTP API -> Colibri
 The API is the same for every backend, so applications do not need hardware-
 specific Mojo code.
 
+### Browser-native WebGPU
+
+The web interface also has a **WebGPU** workspace for private, local inference
+inside a compatible browser. Its default path embeds the exact Fable Gemma 4
+kernel demo. Apple adapters get the original M4-tuned commit; other adapters get
+the Windows-correctness patch that disables unsafe subgroup kernels. The browser
+downloads and caches the model, compiles WGSL kernels, and runs inference through
+the computer's native GPU API. No Colibri server, Mojo process, CUDA installation,
+or NVIDIA GPU is required for this path.
+
+A second, portable path uses WebLLM for a broader set of small quantized models.
+It automatically selects an FP16-shader model only when the adapter exposes
+`shader-f16`; otherwise it chooses an FP32-shader build. See
+[browser WebGPU](docs/WEBGPU.md) for setup, architecture, measured results, and
+the experimental upstream repository's licensing caveat.
+
 ### Backend design
 
 | Backend | Purpose | Current behavior |
@@ -45,6 +61,7 @@ specific Mojo code.
 | Vulkan | Vendor-neutral GPU compute | Standard Khronos compute shader handles f32, int8, int4, and int2 resident MatMul; streaming experts fall back to CPU |
 | OpenVINO | Intel-oriented CPU, GPU, and NPU execution | OpenVINO graphs handle f32, int8, int4, and int2 resident MatMul; streaming experts fall back to CPU |
 | Metal | Apple GPU execution | Existing Colibri Metal backend for macOS and Apple Silicon |
+| Browser WebGPU | No-server local browser inference | Exact Fable Gemma 4 kernels by default; WebLLM portable fallback |
 
 CPU fallback keeps the model functional when an accelerator cannot accept a
 tensor. Vulkan requires a working Vulkan driver for hardware acceleration;
