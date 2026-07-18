@@ -52,6 +52,14 @@ class EnvDefaultsTest(unittest.TestCase):
         self.assertEqual(e["PIPE"], "0")
         self.assertEqual(e["PILOT_REAL"], "1")  # non overridden -> default
 
+    def test_vulkan_assets_default_beside_engine(self):
+        e = self.env_for_with({}, "linux")
+        self.assertEqual(e["COLI_VULKAN_SHADER_DIR"], os.path.dirname(coli.GLM))
+
+    def test_vulkan_asset_override_wins(self):
+        e = self.env_for_with({"COLI_VULKAN_SHADER_DIR": "/custom/shaders"}, "linux")
+        self.assertEqual(e["COLI_VULKAN_SHADER_DIR"], "/custom/shaders")
+
     def test_kill_switch_scope_is_omp_only(self):
         e = self.env_for_with({"COLI_NO_OMP_TUNE": "1"}, "win32")
         self.assertNotIn("OMP_WAIT_POLICY", e)

@@ -161,6 +161,9 @@ def resource_request(a, env):
 
 def env_for(a):
     e = dict(os.environ, SNAP=a.model)
+    # Vulkan SPIR-V assets are installed beside the engine, not in the caller's
+    # working directory. Run-in-place uses the same rule and remains relocatable.
+    e.setdefault("COLI_VULKAN_SHADER_DIR", os.path.dirname(GLM))
     if sys.platform == "win32":
         # COLI_NO_OMP_TUNE spegne SOLO il blocco OMP (stesso perimetro del
         # self-exec di glm.c; presence-based come nel motore: impostarla a

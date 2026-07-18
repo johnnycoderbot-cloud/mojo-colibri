@@ -12,6 +12,10 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#ifdef COLI_VULKAN
+#include <errno.h>
+#include "backend_vulkan.h"
+#endif
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
 #include <sys/resource.h>
 #endif
@@ -37,7 +41,16 @@ typedef struct {
 
 /* ---------- cache LRU degli expert (pesi quantizzati/packed) ---------- */
 enum { EXPERT_INT8 = 1, EXPERT_INT4 = 2, EXPERT_FP4_E2M1 = 3 };
-typedef struct { int eid; uint8_t *g, *u, *d; float *gs, *us, *ds; uint64_t used; } Slot;
+enum { EXPERT_PROJ_GATE = 0, EXPERT_PROJ_UP = 1, EXPERT_PROJ_DOWN = 2 };
+typedef struct {
+    int eid; uint8_t *g, *u, *d; float *gs, *us, *ds; uint64_t used;
+#ifdef COLI_VULKAN
+    ColiVulkanTensor *vg, *vu, *vd;
+    uint64_t vulkan_used;
+    unsigned vulkan_failed;
+    int vulkan_resident;
+#endif
+} Slot;
 typedef struct { Slot *slots; int n, cap; } LCache;
 
 typedef struct {
@@ -49,6 +62,13 @@ typedef struct {
     Layer *L;
     LCache *cache;          /* [n_layers] */
     uint64_t clock, hits, miss;
+#ifdef COLI_VULKAN
+    int vulkan_enabled, vulkan_expert_cap, vulkan_expert_count;
+    uint64_t vulkan_clock, vulkan_calls, vulkan_successes, vulkan_hits;
+    uint64_t vulkan_uploads, vulkan_evictions, vulkan_failures;
+    double vulkan_hit_s, vulkan_upload_s;
+    char vulkan_device[256];
+#endif
     /* kv-cache per-layer: K,V come [H * maxT * head_dim] */
     float **K, **V; int kv_len, max_t;
     double dense_load_s;
@@ -527,6 +547,161 @@ static int auto_cache_capacity(const Cfg *c, int format, int group_size) {
     return cap;
 }
 
+#ifdef COLI_VULKAN
+/* Vulkan residency is deliberately independent from the per-layer CPU cache.
+ * One resident entry reserves a gate/up/down triplet in the device-wide LRU;
+ * individual tensors are uploaded lazily by coli_vulkan_matmul. */
+static void vulkan_slot_release(Model *m, Slot *s, int count_eviction) {
+    int was_resident = s->vulkan_resident;
+    if (s->vg) coli_vulkan_tensor_free(s->vg);
+    if (s->vu) coli_vulkan_tensor_free(s->vu);
+    if (s->vd) coli_vulkan_tensor_free(s->vd);
+    s->vg = NULL; s->vu = NULL; s->vd = NULL;
+    s->vulkan_used = 0;
+    s->vulkan_failed = 0;
+    s->vulkan_resident = 0;
+    if (was_resident) {
+        if (m->vulkan_expert_count > 0) m->vulkan_expert_count--;
+        if (count_eviction) m->vulkan_evictions++;
+    }
+}
+
+static int vulkan_slot_activate(Model *m, Slot *slot) {
+    if (slot->vulkan_resident) return 1;
+    while (m->vulkan_expert_count >= m->vulkan_expert_cap) {
+        Slot *victim = NULL;
+        for (int layer = 0; layer < m->c.n_layers; layer++) {
+            LCache *cache = &m->cache[layer];
+            for (int index = 0; index < cache->n; index++) {
+                Slot *candidate = &cache->slots[index];
+                if (candidate != slot && candidate->vulkan_resident &&
+                    (!victim || candidate->vulkan_used < victim->vulkan_used))
+                    victim = candidate;
+            }
+        }
+        if (!victim) {
+            fprintf(stderr, "[Vulkan] device expert LRU is inconsistent; falling back to CPU\n");
+            return 0;
+        }
+        vulkan_slot_release(m, victim, 1);
+    }
+    slot->vulkan_resident = 1;
+    m->vulkan_expert_count++;
+    return 1;
+}
+
+static const char *vulkan_projection_name(int projection) {
+    if (projection == EXPERT_PROJ_GATE) return "gate_proj";
+    if (projection == EXPERT_PROJ_UP) return "up_proj";
+    return "down_proj";
+}
+
+static int vulkan_matmul_expert(Model *m, Slot *slot, int layer, int projection,
+                                float *y, const float *x, const uint8_t *weights,
+                                const float *scales, int I, int O) {
+    if (!m->vulkan_enabled || m->expert_format != EXPERT_INT8 ||
+        m->expert_group_size != 0) return 0;
+    unsigned failed_bit = 1u << projection;
+    if (slot->vulkan_failed & failed_bit) return 0;
+    if (!vulkan_slot_activate(m, slot)) return 0;
+
+    ColiVulkanTensor **tensor = projection == EXPERT_PROJ_GATE ? &slot->vg
+                              : projection == EXPERT_PROJ_UP ? &slot->vu : &slot->vd;
+    int device_hit = *tensor != NULL;
+    slot->vulkan_used = ++m->vulkan_clock;
+    m->vulkan_calls++;
+    if (device_hit) m->vulkan_hits++;
+    double started = now_s();
+    int ok = coli_vulkan_matmul(tensor, y, x, weights, scales, 1, 1, I, O);
+    double elapsed = now_s() - started;
+    if (device_hit) m->vulkan_hit_s += elapsed;
+    else m->vulkan_upload_s += elapsed;
+    if (!device_hit && *tensor) m->vulkan_uploads++;
+    if (ok) {
+        m->vulkan_successes++;
+        return 1;
+    }
+
+    m->vulkan_failures++;
+    if (*tensor) {
+        coli_vulkan_tensor_free(*tensor);
+        *tensor = NULL;
+    }
+    slot->vulkan_failed |= failed_bit;
+    fprintf(stderr,
+            "[Vulkan] layer %d expert %d %s [%d,%d] failed; "
+            "using CPU for this cached projection\n",
+            layer, slot->eid, vulkan_projection_name(projection), O, I);
+    return 0;
+}
+
+static void model_vulkan_configure(Model *m) {
+    const char *requested = getenv("COLI_OLMOE_VULKAN");
+    if (!requested) return;
+    if (strcmp(requested, "1")) {
+        if (strcmp(requested, "0"))
+            fprintf(stderr, "[Vulkan] COLI_OLMOE_VULKAN must equal 1 to opt in; using CPU\n");
+        return;
+    }
+    if (m->expert_format != EXPERT_INT8 || m->expert_group_size != 0) {
+        fprintf(stderr,
+                "[Vulkan] OLMoE experts require row-scaled INT8; %s/group=%d uses CPU\n",
+                expert_format_name(m->expert_format), m->expert_group_size);
+        return;
+    }
+
+    int64_t maximum = (int64_t)m->c.n_layers * m->c.n_experts;
+    int64_t cpu_slots = 0;
+    for (int layer = 0; layer < m->c.n_layers; layer++) cpu_slots += m->cache[layer].cap;
+    long budget = maximum < 64 ? (long)maximum : 64;
+    const char *setting = getenv("COLI_VULKAN_EXPERTS");
+    if (setting) {
+        char *end = NULL;
+        errno = 0;
+        budget = strtol(setting, &end, 10);
+        if (errno || end == setting || *end || budget < 1 || (int64_t)budget > maximum) {
+            fprintf(stderr,
+                    "[Vulkan] COLI_VULKAN_EXPERTS must be an integer in [1,%lld]; using CPU\n",
+                    (long long)maximum);
+            return;
+        }
+    }
+    if ((int64_t)budget > cpu_slots) {
+        fprintf(stderr,
+                "[Vulkan] expert budget %ld exceeds the %lld live CPU slots; capping it\n",
+                budget, (long long)cpu_slots);
+        budget = (long)cpu_slots;
+    }
+    if (budget < 1) {
+        fprintf(stderr, "[Vulkan] no expert cache slots are available; using CPU\n");
+        return;
+    }
+    if (!coli_vulkan_init()) {
+        fprintf(stderr, "[Vulkan] OLMoE opt-in requested, but initialization failed; using CPU\n");
+        return;
+    }
+
+    m->vulkan_enabled = 1;
+    m->vulkan_expert_cap = (int)budget;
+    snprintf(m->vulkan_device, sizeof(m->vulkan_device), "%s", coli_vulkan_device());
+    fprintf(stderr,
+            "[Vulkan] OLMoE expert path on %s; device LRU budget %d triplets "
+            "(experimental opt-in: validate the token oracle)\n",
+            m->vulkan_device, m->vulkan_expert_cap);
+}
+
+static void model_vulkan_shutdown(Model *m) {
+    if (!m->vulkan_enabled) return;
+    for (int layer = 0; layer < m->c.n_layers; layer++) {
+        LCache *cache = &m->cache[layer];
+        for (int index = 0; index < cache->n; index++)
+            vulkan_slot_release(m, &cache->slots[index], 0);
+    }
+    coli_vulkan_shutdown();
+    m->vulkan_enabled = 0;
+}
+#endif
+
 static void model_init(Model *m, const char *snap, int cap, int format, int group_size) {
     memset(m, 0, sizeof(*m));
     m->expert_format = format;
@@ -556,6 +731,14 @@ static void model_init(Model *m, const char *snap, int cap, int format, int grou
     m->cache = calloc(c->n_layers, sizeof(LCache));
     for (int i = 0; i < c->n_layers; i++) { m->cache[i].cap = cap; m->cache[i].slots = calloc(cap, sizeof(Slot)); }
     m->dense_load_s = now_s() - t0;
+#ifdef COLI_VULKAN
+    model_vulkan_configure(m);
+#else
+    const char *vulkan_requested = getenv("COLI_OLMOE_VULKAN");
+    if (vulkan_requested && !strcmp(vulkan_requested, "1"))
+        fprintf(stderr,
+                "[Vulkan] OLMoE opt-in requested, but this binary has no Vulkan backend; using CPU\n");
+#endif
 }
 
 /* legge un weight dal disco (streaming) e lo quantizza in q[O,I]+scale[O].
@@ -607,7 +790,18 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
         s = &lc->slots[lc->n++];
         s->g = malloc((size_t)ng_bytes); s->u = malloc((size_t)ng_bytes); s->d = malloc((size_t)nd_bytes);
         s->gs = falloc(ng_scales); s->us = falloc(ng_scales); s->ds = falloc(nd_scales);
-    } else { int lru = 0; for (int i = 1; i < lc->n; i++) if (lc->slots[i].used < lc->slots[lru].used) lru = i; s = &lc->slots[lru]; }
+    } else {
+        int lru = 0;
+        for (int i = 1; i < lc->n; i++)
+            if (lc->slots[i].used < lc->slots[lru].used) lru = i;
+        s = &lc->slots[lru];
+#ifdef COLI_VULKAN
+        /* The host buffers below are about to receive a different expert. Any
+         * persistent device copy must be destroyed first or it would retain
+         * the old weights under the reused Slot address. */
+        vulkan_slot_release(m, s, 1);
+#endif
+    }
     float *tmp = falloc(ng > nd ? ng : nd);
     char nm[256];
     snprintf(nm,sizeof(nm),"model.layers.%d.mlp.experts.%d.gate_proj.weight",layer,eid); load_expert_w(m,nm,s->g,s->gs,c->inter,c->hidden,tmp);
@@ -616,6 +810,17 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
     free(tmp);
     s->eid = eid; s->used = ++m->clock;
     *out = s;
+}
+
+static void matmul_expert_slot(Model *m, Slot *slot, int layer, int projection,
+                               float *y, const float *x, const uint8_t *weights,
+                               const float *scales, int I, int O) {
+#ifdef COLI_VULKAN
+    if (vulkan_matmul_expert(m, slot, layer, projection,
+                             y, x, weights, scales, I, O)) return;
+#endif
+    matmul_expert(y, x, weights, scales, I, O,
+                  m->expert_format, m->expert_group_size);
 }
 
 /* ---------- RoPE su un vettore di una testa (head_dim) a posizione assoluta pos ---------- */
@@ -703,10 +908,13 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
         const float *xs = x + (int64_t)s*D;
         for (int kk = 0; kk < K; kk++) {
             Slot *e; expert_get(m, layer, idx[kk], &e);
-            matmul_expert(g, xs, e->g, e->gs, D, I, m->expert_format, m->expert_group_size);     /* gate_proj [I,D] */
-            matmul_expert(u, xs, e->u, e->us, D, I, m->expert_format, m->expert_group_size);     /* up_proj   [I,D] */
+            matmul_expert_slot(m, e, layer, EXPERT_PROJ_GATE,
+                               g, xs, e->g, e->gs, D, I);     /* gate_proj [I,D] */
+            matmul_expert_slot(m, e, layer, EXPERT_PROJ_UP,
+                               u, xs, e->u, e->us, D, I);     /* up_proj   [I,D] */
             for (int i = 0; i < I; i++) { float gv = g[i]; g[i] = (gv / (1.f + expf(-gv))) * u[i]; }
-            matmul_expert(hh, g, e->d, e->ds, I, D, m->expert_format, m->expert_group_size);     /* down_proj [D,I] */
+            matmul_expert_slot(m, e, layer, EXPERT_PROJ_DOWN,
+                               hh, g, e->d, e->ds, I, D);     /* down_proj [D,I] */
             float w = val[kk];
             float *os = out + (int64_t)s*D;
             for (int d = 0; d < D; d++) os[d] += w * hh[d];
@@ -763,6 +971,16 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
     }
 }
 
+static void release_kv_cache(Model *m) {
+    if (!m->K || !m->V) return;
+    for (int layer = 0; layer < m->c.n_layers; layer++) {
+        free(m->K[layer]);
+        free(m->V[layer]);
+    }
+    free(m->K); free(m->V);
+    m->K = NULL; m->V = NULL; m->kv_len = 0; m->max_t = 0;
+}
+
 /* ---------- lettura ref.json ---------- */
 static int *read_int_array(jval *o, const char *key, int *n_out) {
     jval *a = json_get(o, key);
@@ -799,6 +1017,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *refpath = argc > 3 ? argv[3] : "ref.json";
+    int benchmark_repeats = 1;
+    const char *repeat_env = getenv("COLI_BENCH_REPEATS");
+    if (repeat_env) {
+        char *end = NULL; long parsed = strtol(repeat_env, &end, 10);
+        if (end == repeat_env || *end || parsed < 1 || parsed > 10) {
+            fprintf(stderr, "COLI_BENCH_REPEATS must be an integer in [1,10]\n");
+            return 2;
+        }
+        benchmark_repeats = (int)parsed;
+    }
 
     FILE *f = fopen(refpath, "rb"); if(!f){perror(refpath);return 1;}
     fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
@@ -813,9 +1041,16 @@ int main(int argc, char **argv) {
     printf("resident weights loaded in %.1fs | RSS after load: %.2f GB\n", m.dense_load_s, rss_gb());
 
     int *out = malloc((np + n_new) * sizeof(int));
-    double t = now_s();
-    generate(&m, prompt, np, n_new, out);
-    double dt = now_s() - t;
+    double dt = 0.0;
+    for (int repeat = 0; repeat < benchmark_repeats; repeat++) {
+        double t = now_s();
+        generate(&m, prompt, np, n_new, out);
+        dt = now_s() - t;
+        if (benchmark_repeats > 1)
+            fprintf(stderr, "[BENCH] generation %d/%d %.3fs (%.3f tok/s)\n",
+                    repeat + 1, benchmark_repeats, dt, n_new / dt);
+        if (repeat + 1 < benchmark_repeats) release_kv_cache(&m);
+    }
 
     int match = 0;
     printf("\nReference: ");  for (int i=np;i<nfull;i++) printf("%d ", full[i]);
@@ -825,7 +1060,11 @@ int main(int argc, char **argv) {
     const char *minimum_env=getenv("COLI_ORACLE_MIN_MATCH");
     double minimum=minimum_env?atof(minimum_env):1.0;
     if(minimum<0.0||minimum>1.0){
-        fprintf(stderr,"COLI_ORACLE_MIN_MATCH must be between 0 and 1\n"); return 2;
+        fprintf(stderr,"COLI_ORACLE_MIN_MATCH must be between 0 and 1\n");
+#ifdef COLI_VULKAN
+        model_vulkan_shutdown(&m);
+#endif
+        return 2;
     }
     int first_match=n_new==0||out[np]==full[np];
     const char *first_env=getenv("COLI_ORACLE_REQUIRE_FIRST");
@@ -838,7 +1077,25 @@ int main(int argc, char **argv) {
     printf("\nPEAK RSS: %.2f GB\n", rss_gb());
     printf("Expert cache hit rate: %.1f%%  (hit=%llu miss=%llu)\n", tot?100.0*m.hits/tot:0.0,
            (unsigned long long)m.hits, (unsigned long long)m.miss);
+#ifdef COLI_VULKAN
+    if (m.vulkan_enabled)
+        printf("Vulkan experts: device=%s budget=%d resident=%d | "
+               "calls=%llu ok=%llu hits=%llu uploads=%llu evictions=%llu failures=%llu | "
+               "hit_s=%.3f upload_s=%.3f\n",
+               m.vulkan_device, m.vulkan_expert_cap, m.vulkan_expert_count,
+               (unsigned long long)m.vulkan_calls,
+               (unsigned long long)m.vulkan_successes,
+               (unsigned long long)m.vulkan_hits,
+               (unsigned long long)m.vulkan_uploads,
+               (unsigned long long)m.vulkan_evictions,
+               (unsigned long long)m.vulkan_failures,
+               m.vulkan_hit_s, m.vulkan_upload_s);
+#endif
     printf("Speed: %.2f tok/s (%.1fs for %d tokens)\n", n_new/dt, dt, n_new);
+    release_kv_cache(&m);
+#ifdef COLI_VULKAN
+    model_vulkan_shutdown(&m);
+#endif
     free(buf); free(arena);
     return oracle_ok?0:1;
 }

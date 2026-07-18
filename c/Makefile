@@ -223,7 +223,7 @@ ifeq ($(VULKAN),1)
 CFLAGS       += -DCOLI_VULKAN $(VULKAN_CFLAGS)
 LDFLAGS      += $(VULKAN_LDFLAGS)
 VULKAN_OBJ    = backend_vulkan.o
-VULKAN_ASSET  = backend_vulkan.spv backend_vulkan_fast.spv
+VULKAN_ASSET  = backend_vulkan.spv backend_vulkan_fast.spv backend_vulkan_subgroup.spv
 endif
 
 # OpenVINO backend for Intel-oriented CPU/GPU/NPU execution. The C host links
@@ -276,6 +276,10 @@ backend_vulkan.spv: backend_vulkan.comp
 backend_vulkan_fast.spv: backend_vulkan_fast.comp
 	$(GLSLANG) -V --target-env vulkan1.1 $< -o $@
 
+backend_vulkan_subgroup.spv: backend_vulkan_fast.comp
+	$(GLSLANG) -V --target-env vulkan1.1 -DCOLI_VULKAN_LOCAL_SIZE=256 \
+		-DCOLI_VULKAN_VECTOR_INT8=1 -DCOLI_VULKAN_USE_SUBGROUPS=1 $< -o $@
+
 backend_vulkan.o: backend_vulkan.c backend_vulkan.h
 	$(CC) $(CFLAGS) -c backend_vulkan.c -o $@
 
@@ -286,10 +290,15 @@ metal-test: tests/test_backend_metal.mm backend_metal.mm backend_metal.h
 	$(METALXX) tests/test_backend_metal.mm backend_metal.mm -framework Metal -framework Foundation -o backend_metal_test
 	./backend_metal_test
 
-vulkan-test: backend_vulkan.spv backend_vulkan.c backend_vulkan.h tests/test_backend_vulkan.c
+vulkan-test: backend_vulkan.spv backend_vulkan_fast.spv backend_vulkan_subgroup.spv backend_vulkan.c backend_vulkan.h tests/test_backend_vulkan.c
 	$(CC) -O3 -std=c11 -pthread $(VULKAN_CFLAGS) backend_vulkan.c tests/test_backend_vulkan.c \
 		-o backend_vulkan_test $(VULKAN_LDFLAGS) -pthread -lm
 	./backend_vulkan_test
+
+vulkan-bench: backend_vulkan_fast.spv backend_vulkan_subgroup.spv backend_vulkan.c backend_vulkan.h tools/bench_vulkan_backend.c
+	$(CC) -O3 -std=c11 -pthread $(VULKAN_CFLAGS) backend_vulkan.c tools/bench_vulkan_backend.c \
+		-o backend_vulkan_bench$(EXE) $(VULKAN_LDFLAGS) -pthread -lm
+	./backend_vulkan_bench$(EXE) $(ARGS)
 
 openvino-test: backend_openvino.cpp backend_openvino.h tests/test_backend_openvino.cpp
 	$(OPENVINO_CXX) -O3 -std=c++17 $(OPENVINO_CFLAGS) backend_openvino.cpp \
@@ -306,11 +315,11 @@ cuda-bench: backend_cuda.cu backend_cuda.h tests/bench_tensor_core.cu
 	$(NVCC) $(NVCCFLAGS) backend_cuda.cu tests/bench_tensor_core.cu -o backend_cuda_bench$(EXE)
 	./backend_cuda_bench$(EXE)
 
-olmoe$(EXE): olmoe.c st.h json.h compat.h
-	$(CC) $(CFLAGS) olmoe.c -o olmoe$(EXE) $(LDFLAGS)
+olmoe$(EXE): olmoe.c st.h json.h compat.h $(VULKAN_OBJ) $(VULKAN_ASSET)
+	$(CC) $(CFLAGS) olmoe.c $(VULKAN_OBJ) -o olmoe$(EXE) $(LDFLAGS)
 
-olmoe-kernel-bench$(EXE): tools/bench_olmoe_kernels.c olmoe.c st.h json.h compat.h
-	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+olmoe-kernel-bench$(EXE): tools/bench_olmoe_kernels.c olmoe.c st.h json.h compat.h $(VULKAN_OBJ) $(VULKAN_ASSET)
+	$(CC) $(CFLAGS) $< $(VULKAN_OBJ) -o $@ $(LDFLAGS)
 
 # Use a baseline that matches the compiler target. macOS already targets a
 # portable baseline when ARCH is empty; forcing the x86 value there breaks
@@ -354,8 +363,8 @@ tests/test_decode_batch$(EXE): tests/test_decode_batch.c decode_batch.h
 tests/test_idot$(EXE): tests/test_idot.c glm.c st.h uring.h json.h tok.h tok_unicode.h compat.h grammar.h tier.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
-tests/test_olmoe_formats$(EXE): tests/test_olmoe_formats.c olmoe.c st.h json.h compat.h
-	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+tests/test_olmoe_formats$(EXE): tests/test_olmoe_formats.c olmoe.c st.h json.h compat.h $(VULKAN_OBJ) $(VULKAN_ASSET)
+	$(CC) $(CFLAGS) $< $(VULKAN_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_kv_alloc$(EXE): tests/test_kv_alloc.c glm.c st.h json.h tok.h tok_unicode.h compat.h grammar.h tier.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -403,4 +412,4 @@ clean:
 
 bench: iobench$(EXE)
 	@if [ -n "$(ARGS)" ]; then ./iobench$(EXE) $(ARGS); else echo "built iobench$(EXE) — run: ./iobench$(EXE) <file> <MB> <iters> <threads> <direct 0|1>"; fi
-.PHONY: all glm cuda-test cuda-bench cuda-dll metal-test vulkan-test openvino-test portable test-c test-python test check clean install uninstall bench
+.PHONY: all glm cuda-test cuda-bench cuda-dll metal-test vulkan-test vulkan-bench openvino-test portable test-c test-python test check clean install uninstall bench

@@ -213,6 +213,42 @@ export COLI_OPENVINO_DEVICE=CPU
 pixi run -e openvino start-colibri
 ```
 
+On this RTX 3070 profile, the native Windows Vulkan build automatically uses the
+tuned packed-INT8 subgroup kernel and falls back to the portable shader if its
+capabilities or asset are unavailable. Other cards stay portable until their
+kernel is measured. To generate a correctness-gated custom shader, run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\scripts\tune-vulkan.ps1 -Repeats 5 -KeepArtifacts
+```
+
+The command reports the exact `COLI_VULKAN_SHADER` value to use; it does not
+silently overwrite the runtime profile.
+
+The RTX 3070 campaign selected WG256 and measured +31.6% on the weighted decode
+expert mix and +52.1% on an S16 batched matrix fixture. Current OLMoE prefill
+does not yet batch expert calls. These are matrix-kernel gains, not token-rate
+claims; methodology and stress results are in the
+[native RTX 3070 Vulkan report](docs/experiments/rtx3070-vulkan-tuning-2026-07-17.md).
+
+OLMoE can also test an experimental resident Vulkan expert tier. It is kept
+opt-in because, after passing the 12/12 greedy-token oracle, its warm generation
+time on this machine was statistically tied with the exact CPU path. The GPU
+path is useful for continued tuning and for systems with a weaker CPU, but it
+is not presented as an automatic speedup:
+
+```powershell
+$env:SNAP = 'D:\path\to\OLMoE-colibri-int8'
+$env:COLI_OLMOE_VULKAN = '1'
+$env:COLI_VULKAN_SHADER_DIR = (Resolve-Path .\c).Path
+.\c\olmoe.exe 64 int8 .\ref.json
+```
+
+`COLI_VULKAN_EXPERTS` controls the number of resident expert triplets and
+defaults to 64. Increase it only after checking free VRAM; the correctness gate
+and per-projection CPU fallback remain active.
+
 In a second terminal, send a prompt with Mojo:
 
 ```bash

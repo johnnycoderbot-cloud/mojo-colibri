@@ -38,9 +38,12 @@ static VkDescriptorPool g_descriptor_pool;
 static VkDescriptorSet g_descriptor_set;
 static VkCommandPool g_command_pool;
 static VkCommandBuffer g_command_buffer;
-static HostBuffer g_input, g_output;
+static VkFence g_submit_fence;
+static HostBuffer g_input, g_output, g_upload_staging;
 static char g_device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+static char g_shader_profile[32];
 static VkPhysicalDeviceType g_device_type;
+static int g_use_subgroup_shader;
 static int g_available;
 /* The queue, descriptor set, command buffer, and staging buffers are shared.
  * Vulkan requires externally synchronized host access to these objects. */
@@ -50,6 +53,17 @@ static int vk_success(VkResult result, const char *operation) {
     if (result == VK_SUCCESS) return 1;
     fprintf(stderr, "[Vulkan] %s failed (%d)\n", operation, (int)result);
     return 0;
+}
+
+static int submit_and_wait(const char *operation) {
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &g_command_buffer;
+    if (!vk_success(vkResetFences(g_device, 1, &g_submit_fence), "reset fence") ||
+        !vk_success(vkQueueSubmit(g_queue, 1, &submit, g_submit_fence), operation) ||
+        !vk_success(vkWaitForFences(g_device, 1, &g_submit_fence, VK_TRUE, UINT64_MAX),
+                    "wait fence")) return 0;
+    return 1;
 }
 
 static uint32_t memory_type(uint32_t allowed, VkMemoryPropertyFlags required) {
@@ -115,33 +129,98 @@ static int buffer_create(HostBuffer *buffer, VkDeviceSize size) {
                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 }
 
-static int buffer_upload(HostBuffer *buffer, const void *source, VkDeviceSize size) {
-    if (buffer->mapped) {
-        memcpy(buffer->mapped, source, (size_t)size);
+/* Bind a tensor's device-local weight and scale buffers to one allocation.
+ * Thousands of separately cached MoE projections otherwise approach Vulkan's
+ * allocation-count limit and spend more time in the driver than copying data. */
+static int tensor_buffers_create(HostBuffer *weights, VkDeviceSize weight_size,
+                                 HostBuffer *scales, VkDeviceSize scale_size) {
+    memset(weights, 0, sizeof(*weights));
+    memset(scales, 0, sizeof(*scales));
+    weight_size = (weight_size + 3) & ~(VkDeviceSize)3;
+    scale_size = (scale_size + 3) & ~(VkDeviceSize)3;
+    VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.size = weight_size;
+    if (!vk_success(vkCreateBuffer(g_device, &info, NULL, &weights->buffer),
+                    "create weight buffer")) return 0;
+    info.size = scale_size;
+    if (!vk_success(vkCreateBuffer(g_device, &info, NULL, &scales->buffer),
+                    "create scale buffer")) {
+        buffer_destroy(weights); return 0;
+    }
+    VkMemoryRequirements weight_requirements, scale_requirements;
+    vkGetBufferMemoryRequirements(g_device, weights->buffer, &weight_requirements);
+    vkGetBufferMemoryRequirements(g_device, scales->buffer, &scale_requirements);
+    uint32_t type = memory_type(weight_requirements.memoryTypeBits &
+                                scale_requirements.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == UINT32_MAX) {
+        buffer_destroy(scales); buffer_destroy(weights); return 0;
+    }
+    VkDeviceSize scale_offset = (weight_requirements.size +
+                                  scale_requirements.alignment - 1) &
+                                 ~(scale_requirements.alignment - 1);
+    VkMemoryAllocateInfo allocation = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = scale_offset + scale_requirements.size;
+    allocation.memoryTypeIndex = type;
+    if (!vk_success(vkAllocateMemory(g_device, &allocation, NULL, &weights->memory),
+                    "allocate tensor buffers") ||
+        !vk_success(vkBindBufferMemory(g_device, weights->buffer, weights->memory, 0),
+                    "bind weight buffer") ||
+        !vk_success(vkBindBufferMemory(g_device, scales->buffer, weights->memory,
+                                      scale_offset), "bind scale buffer")) {
+        buffer_destroy(scales); buffer_destroy(weights); return 0;
+    }
+    weights->size = weight_size;
+    scales->size = scale_size;
+    return 1;
+}
+
+static int buffers_upload_pair(HostBuffer *first, const void *first_source,
+                               VkDeviceSize first_size, HostBuffer *second,
+                               const void *second_source, VkDeviceSize second_size) {
+    if (first->mapped && second->mapped) {
+        memcpy(first->mapped, first_source, (size_t)first_size);
+        memcpy(second->mapped, second_source, (size_t)second_size);
         return 1;
     }
-    HostBuffer staging;
-    if (!buffer_create_flags(&staging, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return 0;
-    memcpy(staging.mapped, source, (size_t)size);
+    if (first->mapped || second->mapped) return 0;
+    const VkDeviceSize first_copy = (first_size + 3) & ~(VkDeviceSize)3;
+    const VkDeviceSize second_copy = (second_size + 3) & ~(VkDeviceSize)3;
+    const VkDeviceSize second_offset = first_copy;
+    const VkDeviceSize staging_size = second_offset + second_copy;
+    if (!g_upload_staging.buffer || g_upload_staging.size < staging_size) {
+        if (g_device) vkDeviceWaitIdle(g_device);
+        buffer_destroy(&g_upload_staging);
+        if (!buffer_create_flags(&g_upload_staging, staging_size,
+                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return 0;
+    }
+    memcpy(g_upload_staging.mapped, first_source, (size_t)first_size);
+    if (first_copy > first_size)
+        memset((uint8_t *)g_upload_staging.mapped + first_size, 0,
+               (size_t)(first_copy - first_size));
+    memcpy((uint8_t *)g_upload_staging.mapped + second_offset,
+           second_source, (size_t)second_size);
+    if (second_copy > second_size)
+        memset((uint8_t *)g_upload_staging.mapped + second_offset + second_size,
+               0, (size_t)(second_copy - second_size));
     vkResetCommandBuffer(g_command_buffer, 0);
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     int ok = vk_success(vkBeginCommandBuffer(g_command_buffer, &begin), "begin upload");
     if (ok) {
-        VkBufferCopy copy = {0, 0, size};
-        vkCmdCopyBuffer(g_command_buffer, staging.buffer, buffer->buffer, 1, &copy);
+        VkBufferCopy copies[2] = {{0, 0, first_copy},
+                                  {second_offset, 0, second_copy}};
+        vkCmdCopyBuffer(g_command_buffer, g_upload_staging.buffer,
+                        first->buffer, 1, &copies[0]);
+        vkCmdCopyBuffer(g_command_buffer, g_upload_staging.buffer,
+                        second->buffer, 1, &copies[1]);
         ok = vk_success(vkEndCommandBuffer(g_command_buffer), "end upload");
     }
-    if (ok) {
-        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &g_command_buffer;
-        ok = vk_success(vkQueueSubmit(g_queue, 1, &submit, VK_NULL_HANDLE), "submit upload") &&
-             vk_success(vkQueueWaitIdle(g_queue), "wait upload");
-    }
-    buffer_destroy(&staging);
+    if (ok) ok = submit_and_wait("submit upload");
     return ok;
 }
 
@@ -153,12 +232,26 @@ static int buffer_ensure(HostBuffer *buffer, VkDeviceSize size) {
 }
 
 static uint32_t *read_shader(size_t *size_out) {
-    const char *automatic = g_device_type == VK_PHYSICAL_DEVICE_TYPE_CPU ?
-                            "backend_vulkan.spv" : "backend_vulkan_fast.spv";
-    char rooted[96];
+    const char *fallback = g_device_type == VK_PHYSICAL_DEVICE_TYPE_CPU ?
+                           "backend_vulkan.spv" : "backend_vulkan_fast.spv";
+    const char *automatic = g_use_subgroup_shader ?
+                            "backend_vulkan_subgroup.spv" : fallback;
+    const char *directory = getenv("COLI_VULKAN_SHADER_DIR");
+    char rooted[96], rooted_fallback[96], installed[2048] = {0},
+         installed_fallback[2048] = {0};
     snprintf(rooted, sizeof(rooted), "c/%s", automatic);
-    const char *paths[3] = {getenv("COLI_VULKAN_SHADER"), rooted, automatic};
-    for (int index = 0; index < 3; ++index) {
+    snprintf(rooted_fallback, sizeof(rooted_fallback), "c/%s", fallback);
+    if (directory && *directory) {
+        snprintf(installed, sizeof(installed), "%s/%s", directory, automatic);
+        snprintf(installed_fallback, sizeof(installed_fallback), "%s/%s",
+                 directory, fallback);
+    }
+    const char *automatic_profile = g_use_subgroup_shader ? "subgroup-int8" : "portable";
+    const char *paths[7] = {getenv("COLI_VULKAN_SHADER"), installed, rooted, automatic,
+                            installed_fallback, rooted_fallback, fallback};
+    const char *profiles[7] = {"custom", automatic_profile, automatic_profile,
+                               automatic_profile, "portable", "portable", "portable"};
+    for (int index = 0; index < 7; ++index) {
         if (!paths[index] || !*paths[index]) continue;
         FILE *file = fopen(paths[index], "rb");
         if (!file) continue;
@@ -172,9 +265,11 @@ static uint32_t *read_shader(size_t *size_out) {
         }
         fclose(file);
         *size_out = (size_t)length;
+        snprintf(g_shader_profile, sizeof(g_shader_profile), "%s", profiles[index]);
         return bytes;
     }
-    fprintf(stderr, "[Vulkan] shader not found; set COLI_VULKAN_SHADER\n");
+    fprintf(stderr, "[Vulkan] shader not found; set COLI_VULKAN_SHADER or "
+                    "COLI_VULKAN_SHADER_DIR\n");
     return NULL;
 }
 
@@ -200,39 +295,53 @@ static int create_pipeline(void) {
     layout_info.pPushConstantRanges = &push;
     if (!vk_success(vkCreatePipelineLayout(g_device, &layout_info, NULL, &g_pipeline_layout), "create pipeline layout")) return 0;
 
-    size_t shader_size = 0;
-    uint32_t *shader = read_shader(&shader_size);
-    if (!shader) return 0;
-    VkShaderModuleCreateInfo shader_info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    shader_info.codeSize = shader_size;
-    shader_info.pCode = shader;
-    VkShaderModule module;
-    VkResult shader_result = vkCreateShaderModule(g_device, &shader_info, NULL, &module);
-    free(shader);
-    if (!vk_success(shader_result, "create shader module")) return 0;
-    VkPipelineShaderStageCreateInfo stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = module;
-    stage.pName = "main";
-    VkComputePipelineCreateInfo pipeline_info = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    pipeline_info.stage = stage;
-    pipeline_info.layout = g_pipeline_layout;
-    VkResult pipeline_result = vkCreateComputePipelines(g_device, VK_NULL_HANDLE, 1,
-                                                         &pipeline_info, NULL, &g_pipeline);
-    vkDestroyShaderModule(g_device, module, NULL);
-    if (!vk_success(pipeline_result, "create compute pipeline")) return 0;
+    for (int attempt = 0; attempt < 2 && !g_pipeline; ++attempt) {
+        size_t shader_size = 0;
+        uint32_t *shader = read_shader(&shader_size);
+        if (!shader) return 0;
+        VkShaderModuleCreateInfo shader_info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        shader_info.codeSize = shader_size;
+        shader_info.pCode = shader;
+        VkShaderModule module = VK_NULL_HANDLE;
+        VkResult result = vkCreateShaderModule(g_device, &shader_info, NULL, &module);
+        free(shader);
+        if (result == VK_SUCCESS) {
+            VkPipelineShaderStageCreateInfo stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            stage.module = module;
+            stage.pName = "main";
+            VkComputePipelineCreateInfo pipeline_info = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pipeline_info.stage = stage;
+            pipeline_info.layout = g_pipeline_layout;
+            result = vkCreateComputePipelines(g_device, VK_NULL_HANDLE, 1,
+                                              &pipeline_info, NULL, &g_pipeline);
+            vkDestroyShaderModule(g_device, module, NULL);
+        }
+        if (result == VK_SUCCESS) break;
+        int automatic_retry = attempt == 0 && g_use_subgroup_shader &&
+                              !getenv("COLI_VULKAN_SHADER");
+        if (!automatic_retry) return vk_success(result, "create compute pipeline");
+        fprintf(stderr, "[Vulkan] subgroup pipeline failed (%d); retrying portable shader\n",
+                (int)result);
+        g_pipeline = VK_NULL_HANDLE;
+        g_use_subgroup_shader = 0;
+        g_shader_profile[0] = 0;
+    }
+    if (!g_pipeline) return 0;
 
     VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
     VkDescriptorPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool_info.maxSets = 1;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &pool_size;
-    if (!vk_success(vkCreateDescriptorPool(g_device, &pool_info, NULL, &g_descriptor_pool), "create descriptor pool")) return 0;
+    if (!vk_success(vkCreateDescriptorPool(g_device, &pool_info, NULL, &g_descriptor_pool),
+                    "create descriptor pool")) return 0;
     VkDescriptorSetAllocateInfo set_allocate = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     set_allocate.descriptorPool = g_descriptor_pool;
     set_allocate.descriptorSetCount = 1;
     set_allocate.pSetLayouts = &g_set_layout;
-    if (!vk_success(vkAllocateDescriptorSets(g_device, &set_allocate, &g_descriptor_set), "allocate descriptor set")) return 0;
+    if (!vk_success(vkAllocateDescriptorSets(g_device, &set_allocate, &g_descriptor_set),
+                    "allocate descriptor set")) return 0;
 
     VkCommandPoolCreateInfo command_pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     command_pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -242,7 +351,11 @@ static int create_pipeline(void) {
     command_allocate.commandPool = g_command_pool;
     command_allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     command_allocate.commandBufferCount = 1;
-    return vk_success(vkAllocateCommandBuffers(g_device, &command_allocate, &g_command_buffer), "allocate command buffer");
+    if (!vk_success(vkAllocateCommandBuffers(g_device, &command_allocate, &g_command_buffer),
+                    "allocate command buffer")) return 0;
+    VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    return vk_success(vkCreateFence(g_device, &fence, NULL, &g_submit_fence),
+                      "create submit fence");
 }
 
 extern int coli_vulkan_init(void) {
@@ -302,6 +415,9 @@ extern int coli_vulkan_init(void) {
         return 0;
     }
 
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(g_physical, &properties);
+
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = g_queue_family;
@@ -314,13 +430,43 @@ extern int coli_vulkan_init(void) {
         coli_vulkan_shutdown(); return 0;
     }
     vkGetDeviceQueue(g_device, g_queue_family, 0, &g_queue);
-    VkPhysicalDeviceProperties properties;
-    vkGetPhysicalDeviceProperties(g_physical, &properties);
     snprintf(g_device_name, sizeof(g_device_name), "%s", properties.deviceName);
     g_device_type = properties.deviceType;
+    VkPhysicalDeviceSubgroupProperties subgroup = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
+    };
+    VkPhysicalDeviceProperties2 properties2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &subgroup
+    };
+    vkGetPhysicalDeviceProperties2(g_physical, &properties2);
+    /* The second reduction stage uses one subgroup to collect every subgroup
+     * sum: for a 256-lane workgroup, subgroupSize^2 must therefore be >= 256. */
+    int subgroup_capable = g_device_type != VK_PHYSICAL_DEVICE_TYPE_CPU &&
+        properties.limits.maxComputeWorkGroupInvocations >= 256 &&
+        properties.limits.maxComputeWorkGroupSize[0] >= 256 &&
+        subgroup.subgroupSize >= 16 &&
+        (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+        (subgroup.supportedOperations & (VK_SUBGROUP_FEATURE_BASIC_BIT |
+                                         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)) ==
+            (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
+    /* WG256 is an automatic performance profile only on the device measured by
+     * this campaign. Other Vulkan GPUs keep the portable kernel until measured;
+     * an advanced user can opt in after running scripts/tune-vulkan.ps1. */
+    int subgroup_tuned = properties.vendorID == 0x10de && properties.deviceID == 0x2488;
+    const char *subgroup_setting = getenv("COLI_VULKAN_SUBGROUP");
+    if (subgroup_setting && (!strcmp(subgroup_setting, "0") ||
+                             !strcmp(subgroup_setting, "1")))
+        subgroup_tuned = !strcmp(subgroup_setting, "1");
+    else if (subgroup_setting)
+        fprintf(stderr, "[Vulkan] COLI_VULKAN_SUBGROUP must be 0 or 1; using device profile\n");
+    g_use_subgroup_shader = subgroup_capable && subgroup_tuned;
+    if (subgroup_tuned && !subgroup_capable)
+        fprintf(stderr, "[Vulkan] subgroup profile requested but unsupported; using portable shader\n");
     if (!create_pipeline()) { coli_vulkan_shutdown(); return 0; }
     g_available = 1;
-    fprintf(stderr, "[Vulkan] device %s\n", g_device_name);
+    fprintf(stderr, "[Vulkan] device %s profile=%s\n", g_device_name,
+            g_shader_profile[0] ? g_shader_profile : "unknown");
     return 1;
 }
 
@@ -329,6 +475,8 @@ extern void coli_vulkan_shutdown(void) {
     if (g_device) vkDeviceWaitIdle(g_device);
     buffer_destroy(&g_input);
     buffer_destroy(&g_output);
+    buffer_destroy(&g_upload_staging);
+    if (g_submit_fence) vkDestroyFence(g_device, g_submit_fence, NULL);
     if (g_command_pool) vkDestroyCommandPool(g_device, g_command_pool, NULL);
     if (g_descriptor_pool) vkDestroyDescriptorPool(g_device, g_descriptor_pool, NULL);
     if (g_pipeline) vkDestroyPipeline(g_device, g_pipeline, NULL);
@@ -339,8 +487,12 @@ extern void coli_vulkan_shutdown(void) {
     memset(&g_instance, 0, sizeof(g_instance));
     g_physical = VK_NULL_HANDLE; g_device = VK_NULL_HANDLE; g_queue = VK_NULL_HANDLE;
     g_set_layout = VK_NULL_HANDLE; g_pipeline_layout = VK_NULL_HANDLE; g_pipeline = VK_NULL_HANDLE;
-    g_descriptor_pool = VK_NULL_HANDLE; g_command_pool = VK_NULL_HANDLE; g_command_buffer = VK_NULL_HANDLE;
+    g_descriptor_pool = VK_NULL_HANDLE; g_descriptor_set = VK_NULL_HANDLE;
+    g_command_pool = VK_NULL_HANDLE; g_command_buffer = VK_NULL_HANDLE;
+    g_submit_fence = VK_NULL_HANDLE;
     g_available = 0; g_device_name[0] = 0; g_device_type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    g_shader_profile[0] = 0;
+    g_use_subgroup_shader = 0;
     pthread_mutex_unlock(&g_backend_lock);
 }
 
@@ -357,8 +509,10 @@ static size_t weight_bytes(int fmt, int I, int O) {
 
 static void tensor_destroy(ColiVulkanTensor *tensor) {
     if (!tensor) return;
-    buffer_destroy(&tensor->weights);
+    /* Device-local scales share the weight allocation, so destroy their buffer
+     * before the owner frees that memory. Host-visible buffers remain separate. */
     buffer_destroy(&tensor->scales);
+    buffer_destroy(&tensor->weights);
     free(tensor);
 }
 
@@ -373,12 +527,15 @@ static ColiVulkanTensor *tensor_create(const void *weights, const float *scales,
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                      (g_device_type == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0 :
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    if (!tensor || !buffer_create_flags(&tensor->weights, bytes, usage, memory) ||
-        !buffer_create_flags(&tensor->scales, (size_t)O * sizeof(float), usage, memory)) {
-        tensor_destroy(tensor);
-        return NULL;
+    int buffers_created = 0;
+    if (tensor) {
+        buffers_created = g_device_type == VK_PHYSICAL_DEVICE_TYPE_CPU
+            ? buffer_create_flags(&tensor->weights, bytes, usage, memory) &&
+              buffer_create_flags(&tensor->scales, (size_t)O * sizeof(float), usage, memory)
+            : tensor_buffers_create(&tensor->weights, bytes, &tensor->scales,
+                                    (size_t)O * sizeof(float));
     }
-    if (!buffer_upload(&tensor->weights, weights, bytes)) {
+    if (!tensor || !buffers_created) {
         tensor_destroy(tensor);
         return NULL;
     }
@@ -388,8 +545,9 @@ static ColiVulkanTensor *tensor_create(const void *weights, const float *scales,
         zero_scales = (float *)calloc((size_t)O, sizeof(float));
         scale_source = zero_scales;
     }
-    int uploaded = scale_source && buffer_upload(&tensor->scales, scale_source,
-                                                  (VkDeviceSize)O * sizeof(float));
+    int uploaded = scale_source && buffers_upload_pair(
+        &tensor->weights, weights, bytes, &tensor->scales, scale_source,
+        (VkDeviceSize)O * sizeof(float));
     free(zero_scales);
     if (!uploaded) {
         tensor_destroy(tensor);
@@ -448,11 +606,7 @@ static int vulkan_matmul_locked(ColiVulkanTensor **tensor,
                        0, sizeof(parameters), &parameters);
     vkCmdDispatch(g_command_buffer, groups_x, groups_y, 1);
     if (!vk_success(vkEndCommandBuffer(g_command_buffer), "end command buffer")) return 0;
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &g_command_buffer;
-    if (!vk_success(vkQueueSubmit(g_queue, 1, &submit, VK_NULL_HANDLE), "submit") ||
-        !vk_success(vkQueueWaitIdle(g_queue), "wait")) return 0;
+    if (!submit_and_wait("submit")) return 0;
     memcpy(y, g_output.mapped, (size_t)output_size);
     return 1;
 }
